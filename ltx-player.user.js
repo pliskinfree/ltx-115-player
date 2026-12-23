@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTX · 115 播放助手
 // @namespace    ltx-115
-// @version      3.0.0-beta.9
+// @version      3.0.0-beta.10
 // @description  从资源卡片打开 115 播放器，按番号查找已有视频，预览并整理云下载目录。
 // @author       pliskinfree
 // @license      MIT
@@ -222,7 +222,7 @@
     d.showModal();
   });
   function codeFor(copy) {
-    const raw = copy.closest('[data-code]')?.dataset.code ||
+    const raw = pickerCode(copy.closest(pickerSelector)) || copy.closest('[data-code]')?.dataset.code ||
       copy.closest('.hero-info')?.querySelector('.code-pill:not(.done) span')?.textContent;
     return String(raw || '').normalize('NFKC').trim().toUpperCase();
   }
@@ -243,13 +243,13 @@
     });
     return matches;
   }
-  function pickVideo(rows, code) {
-    const matches = matchingVideos(rows,code);
+  function pickVideo(rows, code, expected) {
+    const matches = matchingVideos(rows,code).filter(f=>sameSize(f,expected));
     if (!matches.length) throw Error('无法核对文件名与番号 '+code+'，已停止播放。请检查 115 文件名。');
     if (matches.length !== 1) throw Error('多个视频符合 '+code+'，请在 115 中选择分集。');
     return matches[0];
   }
-  async function resolveVideo(id, code, active, fileOnly=false) {
+  async function resolveVideo(id, code, active, fileOnly=false, expected) {
     if (!/^[1-9]\d*$/.test(id)) throw Error('无效的文件 ID。');
     const j = await query(filesAPI+'/get_info', {file_id:id});
     const data = Array.isArray(j.data) ? j.data : [j.data];
@@ -259,11 +259,11 @@
     const file = (f.fid && String(f.fid)!=='0') || Number(f.is_dir)===0 || Number(f.iv)===1;
     const actual = file ? (f.fid || f.file_id) : (f.cid || f.file_id);
     if (String(actual)!==String(id)) throw Error('115 返回的文件 ID 不一致，已停止播放。');
-    if (file) return pickVideo([f],code);
+    if (file) return pickVideo([f],code,expected);
     if (fileOnly) throw Error('期待视频文件，实际为目录。');
-    return locateInDirectory(id,code,active);
+    return locateInDirectory(id,code,active,expected);
   }
-  async function locateInDirectory(id, code, active) {
+  async function locateInDirectory(id, code, active, expected) {
     const rows = [];
     for (let page = 0; page < 5 && active(); page++) {
       const offset = rows.length;
@@ -273,12 +273,12 @@
         throw Error('目录分页响应异常');
       rows.push(...list.data);
       if (list.count == null ? list.data.length < 100 : rows.length >= Number(list.count))
-        return pickVideo(rows,code);
+        return pickVideo(rows,code,expected);
       if (!list.data.length) break;
     }
     throw Error('目录未能完整读取');
   }
-  async function searchDrive(code, active) {
+  async function searchCandidates(code, active) {
     const words = new Set([code,code.replace(/[-_. ]+/g,''),code.replace(/[-_. ]+/g,'_')]);
     const found = new Map();
     for (const word of words) {
@@ -292,14 +292,19 @@
         found.set(fid,f);
       }
     }
-    if (!found.size || !active()) return;
-    const candidate = pickVideo([...found.values()],code);
-    const verified = await resolveVideo(candidate.fid || candidate.file_id,code,active,true);
+    return found;
+  }
+  async function searchDrive(code, active, expected) {
+    if (expected==='task') return;
+    const found=await searchCandidates(code,active);
+    if (!found || !active() || ![...found.values()].some(f=>sameSize(f,expected))) return;
+    const candidate = pickVideo([...found.values()],code,expected);
+    const verified = await resolveVideo(candidate.fid || candidate.file_id,code,active,true,expected);
     if (!verified || (verified.pc || verified.pick_code)!==(candidate.pc || candidate.pick_code))
       throw Error('搜索结果与文件详情不一致，已停止播放。');
     return verified;
   }
-  async function locateCompleted(id, code, show, active) {
+  async function locateCompleted(id, code, show, active, expected) {
     let reason;
     for (let attempt=0; attempt<3 && active(); attempt++) {
       if (attempt) {
@@ -308,7 +313,7 @@
         if (!active()) return;
       }
       try {
-        const video = id && String(id)!=='0' && await resolveVideo(id,code,active);
+        const video = id && String(id)!=='0' && await resolveVideo(id,code,active,false,expected);
         if (video) return video;
         reason = '任务暂无文件详情';
       } catch (e) {
@@ -317,7 +322,7 @@
       }
       if (!active()) return;
       show('正在全盘搜索 '+code+'…');
-      const other = await searchDrive(code,active);
+      const other = await searchDrive(code,active,expected);
       if (other) return other;
     }
     if (active()) throw Error(reason+'。全盘也未找到可核对的 '+code+'，未重复提交。');
@@ -367,15 +372,15 @@
     location.reload();
   });
 
-  async function prepare(url, show, active, code, readOnly=false, actor='', accepted=()=>{}) {
+  async function prepare(url, show, active, code, readOnly=false, actor='', accepted=()=>{}, expected='') {
     codePattern(code);
     if (!supportedLink(url)) throw Error('仅支持有效的磁力或 ED2K 链接。');
     const key = 'ltx.verified.v3.' + code + ':' + (identity(url) || url);
-    const saved = GM_getValue(key, '');
+    const saved = expected==='task'?'':GM_getValue(key, '');
     if (saved) {
       show('正在核对已保存的视频…');
       try {
-        const video = await resolveVideo(saved, code,active,true);
+        const video = await resolveVideo(saved, code,active,true,expected);
         if (video) return video;
       } catch { /* Retry via task list after file moves or deletions. */ }
     }
@@ -383,7 +388,7 @@
     if (!task) {
       if (!active()) return;
       show('正在全盘搜索 '+code+'…');
-      const existing = await searchDrive(code,active);
+      const existing = await searchDrive(code,active,expected);
       if (!active()) return;
       if (existing) {
         GM_setValue(key,String(existing.fid || existing.file_id));
@@ -412,10 +417,10 @@
     for (let i=0; active() && i<90; i++) {
       if (!task) task = await findTask(url,hash);
       if (task) {
-        if (+task.status < 0) throw Error('云下载失败，请在 115 检查任务。');
+        if (+task.status < 0) throw Object.assign(Error('云下载失败，请从资源列表选择其他版本。'),{failedTask:true});
         if (+task.status === 2 || +task.percentDone >= 100) {
           show('下载完成，正在定位视频…');
-          const video = await locateCompleted(task.file_id, code, show, active);
+          const video = await locateCompleted(task.file_id, code, show, active,expected);
           if (video) {
             GM_setValue(key, String(video.fid || video.file_id || task.file_id));
             return video;
@@ -714,6 +719,102 @@
     location.reload();
   });
 
+  const pickerSelector='dialog[aria-labelledby="resource-picker-title"]';
+  const largeFirst=()=>GM_getValue('ltx.largeFirst',false)===true;
+  const retryVersion=()=>GM_getValue('ltx.switchVersion',false)===true;
+  function option(key,label,on) {
+    GM_registerMenuCommand((on()?'关闭':'开启')+label,()=>{
+      GM_setValue(key,!on());
+      location.reload();
+    });
+  }
+  option('ltx.largeFirst','优先大文件',largeFirst);
+  option('ltx.switchVersion','失败后换一个资源',retryVersion);
+
+  function versionSize(url) {
+    if (!/^ed2k:/i.test(url)) return 'task';
+    const bytes=url.split('|')[3];
+    if (!/^[1-9]\d*$/.test(bytes)) throw Error('该资源没有有效文件大小。');
+    return bytes;
+  }
+  function sameSize(f,expected) {
+    return !expected || expected==='task' || String(f.s??f.file_size??f.size)===expected;
+  }
+  function displaySize(bytes) {
+    const gb=Number(bytes)/1024**3;
+    return gb>=1024?(gb/1024).toFixed(2)+' TB':gb>=1?gb.toFixed(2)+' GB':Math.max(1,Math.round(gb*1024))+' MB';
+  }
+  function sizeRank(label) {
+    const m=/^([\d.]+)\s*(MB|GB|TB)$/i.exec(label.trim());
+    return m ? Number(m[1])*1024**(['MB','GB','TB'].indexOf(m[2].toUpperCase())+2) : 0;
+  }
+  function pickerCode(dialog) {
+    return norm(dialog?.querySelector?.('.code-badge')?.textContent).toUpperCase();
+  }
+  function resources(dialog) {
+    return [...dialog.querySelectorAll('.res-list .res-row')].map(row=>({
+      row,copy:row.querySelector('.res-acts .copy-act'),
+      label:norm(row.querySelector('.res-meta .size')?.textContent),
+      preferred:row.classList.contains('is-default')
+    })).filter(x=>x.copy && !x.copy.disabled);
+  }
+  async function openVersions(trigger,code,active) {
+    if (!trigger.isConnected || codeFor(trigger)!==code) throw Error('作品卡片已变化，请重新选择。');
+    trigger.click();
+    for (let i=0;i<35 && active();i++) {
+      await new Promise(done=>setTimeout(done,100));
+      const d=document.querySelector(pickerSelector+'[open]');
+      if (d && pickerCode(d)===code && resources(d).length) return d;
+    }
+    throw Error('无法读取资源列表，请点击卡片上的资源数量手动选择。');
+  }
+  function chooseRow(d,code,large,skip) {
+    if (!d.open || pickerCode(d)!==code) throw Error('资源列表已关闭或番号变化。');
+    const choices=resources(d).filter(item=>item.copy!==skip);
+    if (large) choices.sort((a,b)=>sizeRank(b.label)-sizeRank(a.label));
+    else choices.sort((a,b)=>Number(b.preferred)-Number(a.preferred));
+    if (!choices.length) throw Error('没有可用的其他资源。');
+    return choices[0];
+  }
+  async function checkVersions(d,button) {
+    const code=pickerCode(d);
+    const active=()=>d.open && pickerCode(d)===code && button.isConnected;
+    button.disabled=true;
+    button.textContent='查询中…';
+    try {
+      codePattern(code);
+      const found=await searchCandidates(code,active);
+      if (!active()) return;
+      for (const item of resources(d)) {
+        const same=[...found.values()].some(f=>sizeRank(item.label)>0 && displaySize(f.s??f.file_size??f.size)===item.label);
+        const meta=item.row.querySelector('.res-meta');
+        if (!meta) continue;
+        meta.querySelector('.ltx-match')?.remove();
+        if (!same) continue;
+        const badge=document.createElement('span');
+        badge.className='ltx-match';
+        badge.style.color='#27b697';
+        badge.textContent='115 疑似已有';
+        badge.title='番号和显示大小相同，播放时再核对精确字节数';
+        meta.append(badge);
+      }
+      button.textContent=found.size?'重查 115':'未搜到 · 重查';
+    } catch(err) { button.textContent='查询失败 · 重试'; button.title=err.message; }
+    finally {button.disabled=false;}
+  }
+  function decoratePicker() {
+    const d=document.querySelector(pickerSelector+'[open]');
+    if (!d) return;
+    const header=d.querySelector('.head-title');
+    if (header && !header.querySelector('.ltx-check')) {
+      const button=document.createElement('button');
+      button.type='button';button.className='ltx-check';button.textContent='查 115';
+      button.style.cssText='color:inherit;border:1px solid #8888;border-radius:6px;padding:4px 8px;cursor:pointer;background:transparent;font-size:13px';
+      button.onclick=e=>{e.stopPropagation();if(e.isTrusted) checkVersions(d,button);};
+      header.append(button);
+    }
+  }
+
   const pending = new Map();
   async function play(copy,readOnly) {
     const w = window.open('about:blank','_blank','popup,width=1060,height=680');
@@ -742,21 +843,46 @@
     try {
       show('正在检查 115 云下载…');
       codePattern(code);
-      const scope = copy.closest('.card[data-code], .detail-page');
-      const actor = scope ? rememberActor(scope,code) : '';
-      const url = selectedLink(copy);
-      const key = code + ':' + (identity(url) || url);
-      const previous = pending.get(key);
-      if (previous && !previous.closed) {
-        w.close();
-        previous.focus();
-        return;
+      const manual=copy.closest(pickerSelector);
+      const trigger=manual?null:copy.parentElement.querySelector('.copy-multi');
+      const scope=copy.closest('.card[data-code], .detail-page');
+      const actor=scope?rememberActor(scope,code):GM_getValue(actorKey(code),'');
+      const mark=makeMarker(code,readOnly);
+      const large=largeFirst();
+      let d=manual, rowCopy=copy;
+      if (trigger && large) {
+        d=await openVersions(trigger,code,active);
+        rowCopy=chooseRow(d,code,true).copy;
       }
-      pending.set(key,w);
+      const tried=new Set();
       let video;
-      const mark = makeMarker(code,readOnly);
-      try { video = await prepare(url,show,active,code,readOnly,actor,mark); }
-      finally { if (pending.get(key) === w) pending.delete(key); }
+      for (let attempt=0;attempt<2 && active();attempt++) {
+        if (d && (!d.open || pickerCode(d)!==code || !d.contains(rowCopy))) throw Error('资源已变更，请重新选择。');
+        const url=selectedLink(rowCopy);
+        const expected=manual||trigger?versionSize(url):'';
+        const key=code+':'+(identity(url)||url);
+        if (tried.has(key)) throw Error('备用链接与原链接相同，已停止。');
+        tried.add(key);
+        heading.textContent=code+(expected && expected!=='task'?' · '+displaySize(expected):'');
+        const previous=pending.get(key);
+        if (previous && !previous.closed) {
+          w.close();previous.focus();return;
+        }
+        pending.set(key,w);
+        try {
+          video=await prepare(url,show,active,code,readOnly,validName(actor)?actor:'',mark,expected);
+          break;
+        } catch(err) {
+          if (!err.failedTask || attempt || manual || !trigger || readOnly || !retryVersion() || !active()) throw err;
+          show('任务失败，正在切换备用资源…');
+          if (!d) d=await openVersions(trigger,code,active);
+          const skip=rowCopy===copy?resources(d).find(x=>x.preferred)?.copy:rowCopy;
+          rowCopy=chooseRow(d,code,large,skip).copy;
+        } finally {
+          if (pending.get(key)===w) pending.delete(key);
+        }
+      }
+      if (d && !manual && d.open && pickerCode(d)===code) d.close();
       if (!active()) return;
       pickVideo([video], code);
       const pc = video?.pc || video?.pick_code;
@@ -774,7 +900,8 @@
   }
   function decorate() {
     indexPage();
-    for (const copy of document.querySelectorAll('.card .copy-btn, .res-btn.copy-btn')) {
+    decoratePicker();
+    for (const copy of document.querySelectorAll('.card .copy-btn, .res-btn.copy-btn, .res-row .res-acts .copy-act')) {
       if (copy.disabled || copy.nextElementSibling?.classList.contains('ltx-play')) continue;
       const b = document.createElement('button');
       b.type = 'button';
@@ -783,13 +910,17 @@
       b.title = !canAdd() ? '只读播放 · 查询已有任务和网盘文件' : '通过 115 播放，按住 Shift 点击只查询，否则未命中会提交云下载';
       b.style.cssText = 'border:none;border-radius:8px;background:#007c72;color:white;font:600 13px system-ui;padding:6px 9px;cursor:pointer;white-space:nowrap;flex-shrink:0';
       b.onclick = e => { e.stopPropagation(); if (e.isTrusted) play(copy,e.shiftKey); };
+      if (copy.matches('.copy-act')) {
+        copy.parentElement.style.flexWrap='wrap';
+        b.title='只播放这一条资源，不自动换版本。Shift 点击只读查询';
+      }
       copy.after(b);
     }
   }
   let frame;
   new MutationObserver(() => {
     if (!frame) frame = requestAnimationFrame(()=>{ frame=0; decorate(); });
-  }).observe(document.body,{subtree:true,childList:true});
+  }).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["open"]});
   decorate();
 
 })();

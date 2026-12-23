@@ -15,7 +15,7 @@ const ctx = {
     o.onload({status:200,responseText:JSON.stringify(replies.shift())});
   }
 };
-vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks});})();',ctx);
+vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks,play});})();',ctx);
 const url='ed2k://|file|ABC-123.mp4|100|'+ 'a'.repeat(32)+'|/';
 const id='123456789123456789';
 const video={fid:id,pc:'abcde123',n:'ABC-123.mp4',s:1024};
@@ -206,6 +206,50 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   replies.push(firstPage,...miss,{state:false,errcode:10008},firstPage,old,{data:[video]});
   assert.equal((await run()).pc,video.pc);
   assert.equal(replies.length,0);
+  cache.clear();
+  const smallBytes='3607772529',largeBytes='10962960423';
+  const smallLink=url.replace('|100|','|'+smallBytes+'|');
+  const largeLink=smallLink.replace(smallBytes,largeBytes).replace('a'.repeat(32),'b'.repeat(32));
+  const smallFile={...video,s:smallBytes,pc:'small1'},largeFile={...video,s:largeBytes,pc:'large1',fid:'12345'};
+  assert.equal(ctx.pickVideo([smallFile,largeFile],'ABC-123',largeBytes).pc,'large1');
+  assert.throws(()=>ctx.pickVideo([smallFile],'ABC-123',largeBytes),/核对/);
+  const codeBadge={textContent:'ABC-123'};
+  let opened='',notice;
+  const picker={open:true,close(){this.open=false},contains:()=>true,querySelector:()=>codeBadge};
+  const rowButton=link=>({closest:sel=>sel.startsWith('dialog')?picker:null,click:()=>clipboard.writeText(link)});
+  const btn1=rowButton(smallLink),btn2=rowButton(largeLink);
+  picker.querySelectorAll=()=>[btn1,btn2].map((btn,i)=>({
+    classList:{contains:()=>!i},querySelector:s=>s.includes('size')?{textContent:i?'10.21 GB':'3.36 GB'}:btn
+  }));
+  const trigger={isConnected:true,closest:sel=>sel==='[data-code]'?{dataset:{code:'ABC-123'}}:null,click(){picker.open=true}};
+  const card={...trigger,click:()=>clipboard.writeText(smallLink),parentElement:{querySelector:()=>trigger}};
+  ctx.document.querySelector=s=>s.startsWith('dialog')?picker:null;
+  ctx.window.open=()=>({document:{body:{style:{},append(){}},createElement(tag){
+    const node={style:{},click(){opened=this.href},replaceChildren(){}};
+    if(tag==='p')notice=node;
+    return node;
+  }}});
+  const taskFor=(link,f)=>({tasks:[{url:link,status:2,file_id:f.fid}]});
+  const failedSmall={tasks:[{url:smallLink,status:-1}]};
+  async function simulate(btn,readOnly,expected,...responses) {
+    opened='';picker.open=true;
+    cache.clear();cache.set('ltx.switchVersion',true);
+    if (btn===card && responses[0]?.tasks?.[0]?.url===largeLink) cache.set('ltx.largeFirst',true);
+    replies.push(...responses);
+    await ctx.play(btn,readOnly);
+    assert.equal(opened,expected?'https://115.com/players/video/'+expected:'',notice.textContent);
+    assert.equal(replies.length,0);
+  }
+  const beforePlay=calls.length;
+  await simulate(btn2,false,'large1',{tasks:[]},{data:[smallFile,largeFile]},...miss.slice(1),{data:[largeFile]});
+  await simulate(btn1,false,'',failedSmall);
+  await simulate(card,true,'',failedSmall);
+  await simulate(card,false,'large1',failedSmall,taskFor(largeLink,largeFile),{data:[largeFile]});
+  await simulate(card,false,'large1',taskFor(largeLink,largeFile),{data:[largeFile]});
+  await simulate(card,false,'small1',taskFor(smallLink,smallFile),{data:[smallFile]});
+  await simulate(card,false,'',{state:false,errcode:911});
+  assert.ok(calls.slice(beforePlay).every(o=>o.method==='GET'));
+  console.log('PASS: per-row play, exact ED2K size, default and large preference, failure fallback, no switching on manual/Shift/login error');
   console.log('PASS: read-only diagnostics, encoded ED2K, renamed file and duplicate recovery on page two');
   console.log('PASS: URL validation, endpoint restrictions, duplicate task and verification errors');
   console.log('PASS: native added list, signed-in queue, existing operations, idempotence, rejected submission, guest, opt-out and Shift');
