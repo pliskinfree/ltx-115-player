@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTX · 115 播放助手
 // @namespace    ltx-115
-// @version      3.0.0-beta.8
+// @version      3.0.0-beta.9
 // @description  从资源卡片打开 115 播放器，按番号查找已有视频，预览并整理云下载目录。
 // @author       pliskinfree
 // @license      MIT
@@ -104,16 +104,123 @@
       return JSON.parse(text.replace(/("(?:file_id|fid|cid|pid|folder_id)"\s*:\s*)(\d{16,})(?=\s*[,}])/g, '$1"$2"'));
     } catch { throw Error('115 返回异常，请检查登录状态。'); }
   }
-  async function findTask(url, hash) {
-    const j = await query(taskEndpoint, {ac:'task_lists', page:1, page_size:50});
-    const rows = j.tasks ?? j.data?.tasks;
-    if (!Array.isArray(rows)) {
-      if (Number(j.count) === 0) return;
-      throw Error('无法读取云下载任务，请先在 115 确认登录和云下载权限。');
+  function taskMatches(t,url,hash) {
+    let source=String(t.url || t.task_url || '');
+    if (/^(ed2k|magnet)%3a/i.test(source)) {
+      try {source=decodeURIComponent(source);} catch {}
     }
-    return rows.find(t => t.url === url || identity(t.url) === identity(url) && !!identity(url) ||
-      (t.info_hash && [identity(url),hash].includes(String(t.info_hash).toLowerCase())));
+    const id=identity(url), other=identity(source);
+    if (id && other) return id===other;
+    return source===url || (!!t.info_hash && [id,hash].includes(String(t.info_hash).toLowerCase()));
   }
+  async function scanTasks(url,hash,active,progress,limit=20) {
+    let seen=0, last='';
+    for (let page=1; page<=limit && active(); page++) {
+      progress(page);
+      const j=await query(taskEndpoint,{ac:'task_lists',page,page_size:50});
+      const rows=j.tasks ?? j.data?.tasks;
+      if (!Array.isArray(rows)) {
+        if (Number(j.count)===0) return {seen,complete:true};
+        throw Error('任务列表格式异常，请检查 115 登录状态。');
+      }
+      const signature=JSON.stringify(rows.map(t=>[t.info_hash,t.url,t.file_id,t.time]));
+      if (page>1 && signature===last) break;
+      last=signature;
+      seen+=rows.length;
+      const task=rows.find(t=>taskMatches(t,url,hash));
+      if (task) return {task,seen,page};
+      const pages=Number(j.page_count ?? j.data?.page_count);
+      const count=Number(j.count ?? j.data?.count);
+      if (!rows.length || (pages>0 ? page>=pages : count>0 ? seen>=count : rows.length<50))
+        return {seen,complete:true};
+      if (page<limit) await new Promise(done=>setTimeout(done,400));
+    }
+    return {seen,complete:false};
+  }
+  async function findTask(url,hash) {
+    return (await scanTasks(url,hash,()=>true,()=>{},1)).task;
+  }
+  async function diagnose(link,active,log) {
+    if (!supportedLink(link) || !/^ed2k:/i.test(link)) throw Error('请粘贴完整的单条 ED2K 文件链接。');
+    const size=link.split('|')[3];
+    let name=link.split('|')[2];
+    try {name=decodeURIComponent(name);} catch {}
+    const match=norm(name).toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z]{2,12})[-_ ]?(\d{2,7})(?![A-Z0-9])/);
+    const code=match ? match[1]+'-'+match[2] : '';
+    log((code||'未提取到番号')+' · '+size+' 字节');
+    const hit=await scanTasks(link,null,active,p=>log('查询任务第 '+p+' 页…',true));
+    if (!active()) return;
+    const t=hit.task;
+    if (!t) log('已检查 '+hit.seen+' 条任务，未匹配链接。'+(hit.complete?'':'未遍历全部记录。'));
+    else {
+      const state=+t.status<0?'失败':+t.status===2||+t.percentDone>=100?'已完成':'未确认完成';
+      log('第 '+hit.page+' 页匹配任务 · '+state+'（状态 '+String(t.status??'未知')+'）');
+      if (t.file_id && String(t.file_id)!=='0') {
+        try {
+          const j=await query(filesAPI+'/get_info',{file_id:t.file_id});
+          const f=Array.isArray(j.data)?j.data[0]:j.data;
+          const file=f && (Number(f.fid)>0 || Number(f.iv)===1 || Number(f.is_dir)===0);
+          const id=file?(f.fid||f.file_id):f?.cid||f?.file_id;
+          if (String(id)!==String(t.file_id)) log('任务返回的文件 ID 无法核实。');
+          else if (file) {
+            const same=String(f.s??f.file_size)===size;
+            log('任务指向文件 · '+(same?'大小一致':'大小不符或未知')+' · '+(code&&codePattern(code).test(norm(f.n||f.file_name))?'番号相符':'文件名可能变化'),false,f.cid);
+          } else log('任务指向文件夹，不能直接判定文件存在。',false,id);
+        } catch {log('任务指向的项目暂时无法查询。可能已移动、删除或接口异常。');}
+      } else log('任务没有提供有效文件 ID。');
+    }
+    if (!code || !active()) return;
+    const results=new Map();
+    let partial=false;
+    for (const word of new Set([code,code.replace('-',''),code.replace('-','_')])) {
+      if (!active()) return;
+      log('按番号搜索网盘…',true);
+      const r=await query(filesAPI+'/search',{cid:0,search_value:word,limit:200,offset:0});
+      if (!Array.isArray(r.data)) throw Error('文件搜索返回格式异常。');
+      if (r.data.length>=200 || Number(r.count)>r.data.length) partial=true;
+      for (const f of r.data) {
+        const id=f.fid||f.file_id;
+        if (!Number(id) || !codePattern(code).test(norm(f.n||f.file_name))) continue;
+        results.set(String(id),f);
+      }
+    }
+    const exact=[...results.values()].filter(f=>String(f.s??f.file_size)===size);
+    log('番号匹配 '+results.size+' 个文件，其中 '+exact.length+' 个字节数相同。'+(partial?'搜索结果可能不全。':''));
+    for (const f of exact.slice(0,5)) log('同大小候选 · '+(f.pc||f.pick_code?'有播放标识':'缺少播放标识'),false,f.cid);
+    log('仅核对元数据。未找到不代表文件已删除。');
+  }
+  GM_registerMenuCommand('诊断 ED2K 任务（只读）',()=>{
+    const host=document.createElement('div');
+    const root=host.attachShadow({mode:'closed'});
+    document.body.append(host);
+    const add=(tag,text='')=>{const el=document.createElement(tag);el.textContent=text;root.append(el);return el;};
+    add('style','dialog{background:white;color:#203245;width:min(590px,85vw);border:none;border-radius:16px;padding:25px;font:15px/1.6 system-ui}dialog::backdrop{background:#132135aa}textarea{width:100%;height:75px}button{cursor:pointer;background:#06766c;color:white;border:none;padding:9px 15px;margin:10px 10px 0 0;border-radius:8px}a{color:#06766c}p{margin:8px 0}');
+    const d=add('dialog');
+    function field(tag,text) {const e=add(tag,text);d.append(e);return e;}
+    field('h2','115 任务诊断');
+    field('p','只读检查前 20 页任务和网盘搜索结果。链接仅在本地解析，查询会将番号发送给 115。');
+    const input=field('textarea');input.placeholder='粘贴单条 ED2K 链接';
+    const run=field('button','开始检查'),close=field('button','关闭'),status=field('p'),out=field('div');
+    close.onclick=()=>d.close();d.onclose=()=>host.remove();
+    run.onclick=async e=>{
+      if (!e.isTrusted || run.disabled) return;
+      run.disabled=true;out.replaceChildren();
+      const url=input.value.trim(); input.value='';
+      try {
+        await diagnose(url,()=>d.open,(line,temp,cid)=>{
+          if (temp) {status.textContent=line;return;}
+          const p=document.createElement('p');p.textContent=line;out.append(p);
+          if (/^\d+$/.test(String(cid))) {
+            const a=document.createElement('a');a.textContent=' 打开目录';a.target='_blank';a.rel='noopener noreferrer';
+            a.href='https://115.com/storage/allfiles?cid='+cid+'&mode=wangpan';p.append(a);
+          }
+        });
+        status.textContent='检查结束';
+      } catch(err) {status.textContent=err.message;}
+      finally {run.disabled=false;}
+    };
+    d.showModal();
+  });
   function codeFor(copy) {
     const raw = copy.closest('[data-code]')?.dataset.code ||
       copy.closest('.hero-info')?.querySelector('.code-pill:not(.done) span')?.textContent;
@@ -296,6 +403,11 @@
       const result = await submitTask(url,target.dir);
       if (!result.existed && !readOnly) accepted();
       hash = result.taskHash?.toLowerCase();
+      if (result.existed) {
+        const history = await scanTasks(url,hash,active,p=>show('任务已存在，检查第 '+p+' 页…'));
+        task=history.task;
+        if (!task) throw Error('115 提示任务已存在，已检查 '+history.seen+' 条仍未定位。请在脚本菜单选择「诊断 ED2K 任务（只读）」。');
+      }
     }
     for (let i=0; active() && i<90; i++) {
       if (!task) task = await findTask(url,hash);
