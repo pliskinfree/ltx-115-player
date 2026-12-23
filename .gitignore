@@ -1,0 +1,12 @@
+.DS_Store
+.env
+.env.*
+node_modules/
+*.log
+*.har
+cookies*.txt
+cookies*.json
+storageState*.json
+playwright-report/
+test-results/
+work/
