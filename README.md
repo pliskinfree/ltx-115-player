@@ -4,13 +4,24 @@
 
 ## [⬇ 直接安装预览版](https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/ltx-player.user.js)
 
-[备用安装 · jsDelivr](https://cdn.jsdelivr.net/gh/pliskinfree/ltx-115-player@v3.0.0-beta.8/ltx-player.user.js)　·　[版本下载](https://github.com/pliskinfree/ltx-115-player/releases)　·　[查看源码](./ltx-player.user.js)　·　[反馈问题](https://github.com/pliskinfree/ltx-115-player/issues)
+[备用安装 · jsDelivr](https://cdn.jsdelivr.net/gh/pliskinfree/ltx-115-player@v3.0.0-beta.10/ltx-player.user.js)　·　[版本下载](https://github.com/pliskinfree/ltx-115-player/releases)　·　[查看源码](./ltx-player.user.js)　·　[反馈问题](https://github.com/pliskinfree/ltx-115-player/issues)
 
 1. 在 Chrome 安装并启用 [Tampermonkey](https://www.tampermonkey.net/) 或 [脚本猫](https://scriptcat.org/)，按管理器提示允许用户脚本运行。
 2. 点击上方「直接安装预览版」，核对名称和权限后确认安装。若只看到源码，可复制全文，在管理器里新建脚本并保存。
 3. 在同一浏览器配置中登录 115，刷新资源库。找一部网盘里已有的作品，按住 **Shift** 点击播放。请允许本站打开播放小窗，并保持原页面开启。
 
 **从手动安装版升级**　若提示更新同名脚本，选择更新。若出现两份播放助手，请只启用一份。独立下载脚本可以保留。预览版的更新地址指向本仓库 main 分支，自动检查频率由脚本管理器决定。希望固定版本时，请在管理器里关闭自动更新。
+
+## 多资源播放 · Beta 10
+
+点击作品卡片上的资源数量，在弹窗中选择对应行的播放按钮。手动选择只播放该版本。多条 ED2K 资源按番号和精确字节数区分，即使同名也可以分别保存。点击「查 115」可按显示大小初筛，实际播放时再次核对。
+
+脚本菜单中的两个选项默认关闭。
+
+- **优先大文件**　点击卡片播放时，优先选显示体积最大的资源。文件大小不能保证画质。
+- **失败后换一个资源**　仅当 115 明确返回任务失败时再试一次。备用资源可能标为「待确认」，自动云下载开启时可能多占用一条任务额度。手选版本和 Shift 只读播放不会自动切换。
+
+若 115 提示任务已存在却找不到文件，在脚本菜单选择「诊断 ED2K 任务（只读）」，粘贴单条链接。助手会检查最多 20 页任务，并按番号和大小查询候选文件。请勿把真实资源链接粘贴到公开 Issue。
 
 ## 使用
 
