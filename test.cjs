@@ -3,22 +3,44 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const src = fs.readFileSync(__dirname+'/ltx-player.user.js','utf8');
 const calls = [], replies = [], requests = [], cache = new Map();
+const root = '123456789123456788', dest='123456789123456787';
+const home={cid:'0',data:[{cid:root,n:'LTXLIB',pid:'0'}]};
+let homeReply=home;
+const handlers={},answers=[];
 const ctx = {
-  document:{querySelector:()=>true,documentElement:{dataset:{}},addEventListener(){}},
+  CustomEvent:class {constructor(type,init){this.type=type;this.detail=init.detail;}},
+  document:{querySelector:()=>true,documentElement:{dataset:{}},addEventListener(k,f){handlers[k]=f},dispatchEvent(e){assert.equal(e.type,"ltx115:result");answers.push(JSON.parse(e.detail))}},
   URL,URLSearchParams,TextEncoder,TextDecoder, setTimeout:f=>f(),
   GM_registerMenuCommand(){},
   unsafeWindow:{navigator:{clipboard:{}}},
   GM_setValue:(k,v)=>cache.set(k,v), GM_getValue:k=>cache.get(k),
   GM_xmlhttpRequest(o){
     calls.push(o); requests.push(o.method);
+    const req=new URL(o.url),params=req.searchParams;
+    if (req.pathname==="/files/add" && new URLSearchParams(o.data).get("cname")==="LTXLIB") homeReply=home;
+    const answer=value=>o.onload({status:200,responseText:JSON.stringify(value)});
+    if(req.pathname==='/files' && params.get('cid')==='0') return answer(homeReply);
+    if(req.pathname==='/files/get_info' && params.get('file_id')===dest)
+      return answer({data:[{cid:dest,pid:root}]});
+    if(req.pathname==='/files/search') assert.ok([root,'9000','0',dest].includes(params.get('cid')));
     assert.ok(replies.length, 'unexpected request');
     o.onload({status:200,responseText:JSON.stringify(replies.shift())});
   }
 };
-vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks,play});})();',ctx);
+vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{canAdd,autoSort,settings,libraries,ensureLibrary,openSettings,prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks,play});})();',ctx);
+const key='ltx.storage.v31';
+function resetLibrary() {
+  cache.clear();
+  cache.set(key,{mode:'ltx',scope:'both',path:[]});
+}
+assert.equal(ctx.settings().mode,'cloud');
+assert.equal(ctx.settings().scope,'both');
+assert.equal(ctx.autoSort(),false);
+assert.equal(ctx.canAdd(),false);
+resetLibrary();
 const url='ed2k://|file|ABC-123.mp4|100|'+ 'a'.repeat(32)+'|/';
 const id='123456789123456789';
-const video={fid:id,pc:'abcde123',n:'ABC-123.mp4',s:1024};
+const video={cid:root,fid:id,pc:'abcde123',n:'ABC-123.mp4',s:1024};
 const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
 (async()=>{
   assert.equal(ctx.parse115('{"fid":123456789123456789}').fid,id);
@@ -42,17 +64,17 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   cache.set("allowCloudAdd",true);
   replies.push({tasks:[]},...miss,{state:true,result:[{state:true,info_hash:'hash'}]},
     {tasks:[{info_hash:'hash',status:1,percentDone:50}]},
-    {tasks:[{url,status:2,file_id:id}]},{data:[{cid:id}]},
-    {cid:id,data:[{...video,n:'ABC-1234.mp4',s:99999,pc:'wrong'},video,{pc:'other',n:'text.txt',s:9999}]});
+    {tasks:[{url,status:2,file_id:id}]},{data:[{cid:id,pid:root}]},
+    {cid:id,data:[{...video,n:'ABC-1234.mp4',s:99999,pc:'wrong'},{...video,cid:id},{pc:'other',n:'text.txt',s:9999}]});
   assert.equal((await run()).pc,video.pc);
   replies.push({data:[video]});
   assert.equal((await run()).pc,video.pc);
-  cache.clear();
+  resetLibrary();
   replies.push({tasks:[{url:url.replace('ABC-123','renamed'),status:2,file_id:id}]},{data:[video]});
   assert.equal((await run()).pc,video.pc);
   assert.equal(requests.filter(x=>x==='POST').length,1);
-  cache.clear();
-  replies.push({tasks:[{url,status:-1}]});
+  resetLibrary();
+  replies.push({tasks:[{url,status:-1}]},...miss);
   await assert.rejects(run(),/云下载失败/);
   replies.push({state:false,errcode:911});
   await assert.rejects(run(),/登录/);
@@ -64,21 +86,21 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   await assert.rejects(run(),/核对/);
   await assert.rejects(ctx.prepare(url,()=>{},()=>true,''),/番号/);
   const done = {tasks:[{url,status:2,file_id:id}]};
-  const folder = {data:[{cid:id}]};
+  const folder = {data:[{cid:id,pid:root}]};
   const page = {cid:id,count:101,data:Array.from({length:100},(_,i)=>({...video,fid:String(i+1),n:'XYZ-'+i+'.mp4'}))};
-  replies.push(done,folder,page,{cid:id,count:101,offset:100,data:[video]});
+  replies.push(done,folder,page,{cid:id,count:101,offset:100,data:[{...video,cid:id}]});
   assert.equal((await run()).pc,video.pc);
-  cache.clear();
+  resetLibrary();
   const hit = [{data:[video]},{data:[]},{data:[video]},{data:[video]}];
   replies.push(done,folder,{cid:'999',data:[{...video,pc:'wrong'}]},...hit);
   assert.equal((await run()).pc,video.pc);
-  cache.clear();
-  replies.push(done,folder,{cid:id,data:[]},...miss,folder,{cid:id,data:[video]});
+  resetLibrary();
+  replies.push(done,folder,{cid:id,data:[]},...miss,folder,{cid:id,data:[{...video,cid:id}]});
   assert.equal((await run()).pc,video.pc);
-  cache.clear();
+  resetLibrary();
   replies.push({tasks:[]},...hit);
   assert.equal((await run()).pc,video.pc);
-  cache.clear();
+  resetLibrary();
   replies.push({tasks:[]},{data:[video,{...video,fid:'777'}]},...miss.slice(1));
   await assert.rejects(run(),/多个/);
   assert.equal(requests.filter(x=>x==='POST').length,1);
@@ -93,14 +115,13 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   assert.equal(ctx.candidate({folder:true,name:'ABC–123–LTX'}).actor,first);
   assert.equal(ctx.candidate({folder:false,name:'abc123.mp4'}).actor,first);
   for (const name of ['VR','演员甲','未分类','合集']) assert.equal(ctx.candidate({folder:true,name}),undefined);
-  const root = '123456789123456788', dest='123456789123456787';
-  const home={cid:'0',data:[{cid:root,n:'云下载',pid:'0'}]};
+
   const dir={cid:dest,pid:root,n:first};
   const item={folder:false,id,name:video.n};
   const from={cid:root,data:[{...video,cid:root},dir]};
   const empty={cid:dest,data:[]}, moved={cid:dest,data:[{...video,cid:dest}]};
   cache.set('archive.new',true);
-  replies.push({tasks:[]},...miss,home,{cid:root,data:[]},{state:true},from,
+  replies.push({tasks:[]},...miss,{cid:root,data:[]},{state:true},from,
     {state:true,result:[{state:true}]},done,{data:[video]});
   await ctx.prepare(url,()=>{},()=>true,'ABC-123',false,first);
   const [mkdir,submit]=calls.filter(o=>o.method==='POST').slice(-2);
@@ -117,12 +138,12 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   await assert.rejects(ctx.moveOne(root,item,first),/重名/);
   replies.push({cid:root,data:[]});
   await assert.rejects(ctx.moveOne(root,item,first),/变更/);
-  cache.clear(); cache.set('archive.new',true); cache.set('allowCloudAdd',true);
+  resetLibrary(); cache.set('archive.new',true); cache.set('allowCloudAdd',true);
   replies.push({tasks:[]},...miss);
   await assert.rejects(ctx.prepare(url,()=>{},()=>true,'ABC-123',true,first),/只读模式/);
   assert.equal(count,requests.filter(x=>x==='POST').length);
   assert.equal(replies.length,0);
-  cache.clear();
+  resetLibrary();
   ctx.location={origin:'https://ltxlib.dpdns.org'};
   const makeRow = (code,value='',edited=false)=>({code,input:{value},note:{},edited});
   const blank=makeRow('ABC-123'), manual=makeRow('ABC-123','手填'), other=makeRow('ABC-123');
@@ -155,7 +176,7 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   store.set(addedKey,JSON.stringify(['OLD-123']));
   const keep={kind:'want',key:'OLD-123',deleted:false,updatedAt:1};
   store.set(queueKey,JSON.stringify({ops:{['want\0OLD-123']:keep},pendingMigrateMode:'merge'}));
-  cache.clear(); cache.set('allowCloudAdd',true);
+  resetLibrary(); cache.set('allowCloudAdd',true);
   ctx.makeMarker('ABC-123',true)();
   assert.equal(events.length,0);
   const mark=ctx.makeMarker('ABC-123',false);
@@ -188,9 +209,9 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   assert.throws(()=>ctx.request115('https://example.org/',{}),/允许列表/);
   await assert.rejects(ctx.submitTask(url,'-1'),/目录/);
   replies.push({state:true,result:[{state:false,errcode:10008}]});
-  assert.equal((await ctx.submitTask(url)).existed,true);
+  assert.equal((await ctx.submitTask(url,root)).existed,true);
   replies.push({state:true,result:[{state:false,errcode:911}]});
-  await assert.rejects(ctx.submitTask(url),/登录/);
+  await assert.rejects(ctx.submitTask(url,root),/登录/);
   assert.equal(replies.length,0);
   const start=calls.length, lines=[];
   const old={tasks:[{url:encodeURIComponent(url.replace('ABC-123','renamed')),status:2,file_id:id}]};
@@ -202,11 +223,11 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   assert.ok(lines.some(x=>x.includes('1 个字节数相同')));
   assert.ok(calls.slice(start).every(o=>o.method==='GET' && !o.url.includes('a'.repeat(32))));
   assert.equal(replies.length,0);
-  cache.clear(); cache.set('allowCloudAdd',true);
+  resetLibrary(); cache.set('allowCloudAdd',true);
   replies.push(firstPage,...miss,{state:false,errcode:10008},firstPage,old,{data:[video]});
   assert.equal((await run()).pc,video.pc);
   assert.equal(replies.length,0);
-  cache.clear();
+  resetLibrary();
   const smallBytes='3607772529',largeBytes='10962960423';
   const smallLink=url.replace('|100|','|'+smallBytes+'|');
   const largeLink=smallLink.replace(smallBytes,largeBytes).replace('a'.repeat(32),'b'.repeat(32));
@@ -233,7 +254,7 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   const failedSmall={tasks:[{url:smallLink,status:-1}]};
   async function simulate(btn,readOnly,expected,...responses) {
     opened='';picker.open=true;
-    cache.clear();cache.set('ltx.switchVersion',true);
+    resetLibrary();cache.set('ltx.switchVersion',true);
     if (btn===card && responses[0]?.tasks?.[0]?.url===largeLink) cache.set('ltx.largeFirst',true);
     replies.push(...responses);
     await ctx.play(btn,readOnly);
@@ -242,13 +263,182 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   }
   const beforePlay=calls.length;
   await simulate(btn2,false,'large1',{tasks:[]},{data:[smallFile,largeFile]},...miss.slice(1),{data:[largeFile]});
-  await simulate(btn1,false,'',failedSmall);
-  await simulate(card,true,'',failedSmall);
-  await simulate(card,false,'large1',failedSmall,taskFor(largeLink,largeFile),{data:[largeFile]});
+  await simulate(btn1,false,'',failedSmall,...miss);
+  await simulate(card,true,'',failedSmall,...miss);
+  await simulate(card,false,'large1',failedSmall,...miss,taskFor(largeLink,largeFile),{data:[largeFile]});
   await simulate(card,false,'large1',taskFor(largeLink,largeFile),{data:[largeFile]});
   await simulate(card,false,'small1',taskFor(smallLink,smallFile),{data:[smallFile]});
   await simulate(card,false,'',{state:false,errcode:911});
   assert.ok(calls.slice(beforePlay).every(o=>o.method==='GET'));
+  const currentDetail={matches:()=>true,querySelector:sel=>sel.includes('code-pill')?{textContent:'ABC-123'}:{
+    lastElementChild:{title:'收藏演员',textContent:'★'},
+    querySelector:key=>key==='.actor-chip-main'?{querySelector:()=>({textContent:first})}:null
+  }};
+  resetLibrary();
+  assert.equal(ctx.rememberActor(currentDetail,'ABC-123'),first);
+  assert.equal(ctx.detailActor({querySelector:()=>currentDetail},'ABC-123'),first);
+  const outside={...video,cid:'9000',pc:'outside'};
+  const otherRoot={data:[{cid:'9000',pid:'0'}]};
+  const nested={...video,cid:dest,pc:'inside'};
+  const scopedHit=[{data:[outside,nested]},otherRoot,...miss.slice(1),{data:[nested]}];
+  replies.push(done,{data:[outside]},otherRoot,...scopedHit);
+  assert.equal((await run()).pc,'inside');
+  replies.push({data:[outside]},otherRoot,{tasks:[]},...scopedHit);
+  assert.equal((await run()).pc,'inside');
+  resetLibrary();
+  cache.set('allowCloudAdd',true);cache.set('archive.new',false);
+  replies.push({tasks:[]},...miss,{state:true},done,{data:[video]});
+  assert.equal((await run()).pc,video.pc);
+  const lastSubmit=calls.filter(o=>o.method==='POST').at(-1);
+  assert.equal(new URLSearchParams(lastSubmit.data).get('wp_path_id'),root);
+  const sent=calls.length;
+  homeReply={cid:'0',data:[{cid:'9000',pid:'0',n:'云下载'}]};
+  const legacyHome=homeReply;
+  const legacyFile={...video,cid:'9000',pc:'legacy1'};
+  const legacyHit=[{data:[legacyFile]},...miss.slice(1),{data:[legacyFile]}];
+  resetLibrary();cache.set('allowCloudAdd',true);
+  replies.push({tasks:[]},...legacyHit);
+  assert.equal((await run()).pc,'legacy1');
+  homeReply={cid:'0',data:[...home.data,...legacyHome.data]};
+  replies.push({tasks:[]},...miss,...legacyHit);
+  assert.equal((await run()).pc,'legacy1');
+  replies.push(done,{data:[legacyFile]},otherRoot,...miss,{data:[legacyFile]});
+  assert.equal((await run()).pc,'legacy1');
+  replies.push(done,{data:[legacyFile]},otherRoot,...hit);
+  assert.equal((await run()).pc,video.pc);
+  resetLibrary();
+  replies.push({tasks:[{url,status:-1}]},...miss,...legacyHit);
+  assert.equal((await run()).pc,'legacy1');
+  cache.set(key,{mode:'ltx',scope:'only',path:[]});
+  const beforeOff=calls.length;
+  replies.push({tasks:[]},...miss);
+  await assert.rejects(run(),/只读模式/);
+  assert.ok(!calls.slice(beforeOff).some(o=>o.url.includes('cid=9000')));
+  assert.ok(calls.slice(sent).every(o=>o.method==='GET'));
+  resetLibrary();
+  homeReply={cid:'0',data:[]};
+  replies.push({tasks:[]});
+  await assert.rejects(run(),/只读模式/);
+  assert.ok(calls.slice(sent).every(o=>o.method==='GET'));
+  assert.ok(!calls.some(o=>o.url.includes('/search?cid=0')));
+  cache.set('allowCloudAdd',true);
+  replies.push({tasks:[]},{state:true},{state:true},done,{data:[video]});
+  assert.equal((await run()).pc,video.pc);
+  const created=calls.slice(sent).filter(o=>o.method==='POST');
+  assert.equal(created.length,2);
+  assert.equal(new URLSearchParams(created[0].data).get('cname'),'LTXLIB');
+  assert.equal(new URLSearchParams(created[1].data).get('wp_path_id'),root);
+  assert.equal(replies.length,0);
+  console.log('PASS: old-only drive, primary priority, completed/failed tasks, opt-out, no global search, read-only and first download');
+  homeReply=home;
+  resetLibrary();cache.set('archive.new',true);
+  const cardClick={matches:sel=>sel.includes('.card .add-btn'),closest:sel=>
+    sel==='[data-code]'?{dataset:{code:'ABC-123'}}:sel.startsWith('.card')?scope:null};
+  const press=button=>handlers.click({isTrusted:true,target:{closest:()=>button}});
+  const send=async (link,type='115')=>{
+    const id='r'+(answers.length+1);
+    await handlers['ltx115:add']({detail:JSON.stringify({id,urls:[link],target:{type,dir:'999'}})});
+    assert.equal(answers.at(-1).id,id);
+    return answers.at(-1);
+  };
+  assert.equal(ctx.document.documentElement.dataset.ltx115,'1');
+  assert.equal((await send(url)).ok,false);
+  press(cardClick);
+  replies.push(from,{state:true});
+  assert.equal((await send(url)).ok,true);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('wp_path_id'),dest);
+  assert.equal((await send(url)).ok,false);
+  const resourceClick={matches:s=>s.includes('.res-row .add-act'),closest:s=>s.startsWith('dialog')?picker:null};
+  press(resourceClick);
+  replies.push(from,{state:false,errcode:10008});
+  assert.equal((await send(largeLink)).existed,true);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('url[0]'),largeLink);
+  cache.set('archive.new',false);
+  press({matches:s=>s.includes('batch-title'),textContent:'发送 2 部（4 GB）'});
+  replies.push({state:true},{state:true});
+  assert.ok((await send(url)).ok && (await send(largeLink)).ok);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('wp_path_id'),root);
+  assert.equal((await send(url)).ok,false);
+  press(cardClick);
+  replies.push({state:false,errcode:911});
+  assert.equal((await send(url)).ok,false);
+  assert.equal(replies.length,0);
+  assert.equal((await send(url,'aria2')).ok,false);
+  resetLibrary();
+  cache.delete(key);
+  cache.set("archive.new",false);
+  homeReply={cid:'0',data:[...home.data,...legacyHome.data]};
+  assert.equal(ctx.settings().mode,'cloud');
+  cache.set('ltx.legacyCloud',false);
+  assert.equal(ctx.settings().scope,'only');
+  cache.set(key,{mode:'cloud',scope:'both',path:[]});
+  assert.deepEqual(Array.from((await ctx.libraries()).ids),['9000']);
+  press(cardClick);
+  replies.push({state:true});
+  assert.equal((await send(url)).ok,true);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('wp_path_id'),'9000');
+  cache.set(key,{mode:'ltx',scope:'all',path:[]});
+  replies.push({tasks:[]},...legacyHit);
+  assert.equal((await run()).pc,'legacy1');
+  assert.ok(calls.slice(-4,-1).every(o=>new URL(o.url).searchParams.get('cid')==='0'));
+  press(cardClick);
+  replies.push({state:true});
+  assert.equal((await send(url)).ok,true);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('wp_path_id'),root);
+  homeReply=legacyHome;
+  cache.set('ltx.createRoot',false);
+  const beforeMissing=calls.length;
+  await assert.rejects(ctx.ensureLibrary(),/新建/);
+  cache.set(key,{mode:'custom',scope:'only',path:[{id:root,name:'LTXLIB'}]});
+  await assert.rejects(ctx.ensureLibrary(),/重新选择/);
+  assert.ok(calls.slice(beforeMissing).every(o=>o.method==='GET'));
+  homeReply=home;
+  resetLibrary();
+  const folderReply={cid:root,data:[{cid:dest,pid:root,n:'电影'}]};
+  const elements=[];
+  class Element {
+    constructor(tag){this.tag=tag;this.children=[];elements.push(this);}
+    append(el){this.children.push(el)}
+    replaceChildren(){this.children=[]}
+    attachShadow(){return new Element('shadow')}
+    showModal(){this.open=true}
+    close(){this.open=false;this.onclose()}
+    remove(){this.isConnected=false}
+  }
+  let reloads=0;
+  ctx.location={reload(){reloads++}};
+  ctx.document.body=new Element('body');
+  ctx.document.createElement=tag=>new Element(tag);
+  ctx.openSettings();
+  const selects=elements.filter(e=>e.tag==='select');
+  const click=label=>elements.findLast(e=>e.tag==='button'&&e.textContent===label).onclick({isTrusted:true});
+  assert.equal(selects[0].value,'ltx');
+  selects[0].value='custom';selects[0].onchange();
+  await click('保存并刷新');
+  assert.equal(reloads,0);
+  await click('从根目录选择');
+  replies.push(folderReply,{cid:dest,data:[]});
+  await click('📁 LTXLIB');
+  await click('📁 电影');
+  click('选用当前目录');
+  selects[1].value='only';selects[1].onchange();
+  replies.push(folderReply);
+  await click('保存并刷新');
+  assert.equal(reloads,1);
+  assert.equal(cache.get(key).path[1].id,dest);
+  replies.push(folderReply);
+  assert.deepEqual(Array.from((await ctx.libraries()).ids),[dest]);
+  cache.set('archive.new',false);
+  press(cardClick);
+  replies.push(folderReply,folderReply,{state:true});
+  assert.equal((await send(url)).ok,true);
+  assert.equal(new URLSearchParams(calls.at(-1).data).get('wp_path_id'),dest);
+  replies.push({cid:root,data:[{cid:'777',pid:root,n:'电影'}]});
+  await assert.rejects(ctx.cloudRoot(),/重新选择/);
+  assert.equal(replies.length,0);
+  console.log('PASS: settings panel, nested picker, stale ID, creation disabled, cloud deduplication, global read and scoped downloads');
+  console.log('PASS: site bridge, trusted click, first actor, chosen version, duplicate, sequential batch, rejected task and unsupported client');
+  console.log('PASS: new actor controls, private root, nested folders, outside task/cache, no fallback after missing root');
   console.log('PASS: per-row play, exact ED2K size, default and large preference, failure fallback, no switching on manual/Shift/login error');
   console.log('PASS: read-only diagnostics, encoded ED2K, renamed file and duplicate recovery on page two');
   console.log('PASS: URL validation, endpoint restrictions, duplicate task and verification errors');

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LTX · 115 播放助手
 // @namespace    ltx-115
-// @version      3.0.0-beta.10
-// @description  从资源卡片打开 115 播放器，按番号查找已有视频，预览并整理云下载目录。
+// @version      3.1.0-beta.1
+// @description  接管原站 115 下载按钮并支持播放，可选择缓存目录、检索范围和演员归档。
 // @author       pliskinfree
 // @license      MIT
 // @homepageURL  https://github.com/pliskinfree/ltx-115-player
@@ -77,6 +77,7 @@
   async function submitTask(link, folder) {
     if (!supportedLink(link)) throw Error('资源链接无效。');
     const fields = {ac:'add_task_urls','url[0]':link};
+    if (!folder) throw Error('未指定保存目录。');
     if (folder) {
       if (!/^[1-9]\d*$/.test(folder)) throw Error('保存目录无效。');
       fields.wp_path_id=folder;
@@ -140,6 +141,25 @@
   async function findTask(url,hash) {
     return (await scanTasks(url,hash,()=>true,()=>{},1)).task;
   }
+  // Verify the actual parent chain, including files found through old tasks.
+  async function inside(root,parent) {
+    if (root==='0') return true;
+    let id=String(parent);
+    const visited=new Set();
+    while (/^[1-9]\d*$/.test(id) && visited.size<30 && !visited.has(id)) {
+      if (id===root) return true;
+      visited.add(id);
+      const r=await query(filesAPI+'/get_info',{file_id:id});
+      const dir=Array.isArray(r.data)?r.data[0]:r.data;
+      if (!dir || Number(dir.fid)>0 || String(dir.cid)!==id) return false;
+      id=String(dir.pid ?? dir.parent_id);
+    }
+    return false;
+  }
+  async function allowedParent(libs,id) {
+    for (const root of libs.ids) if (await inside(root,id)) return true;
+    return false;
+  }
   async function diagnose(link,active,log) {
     if (!supportedLink(link) || !/^ed2k:/i.test(link)) throw Error('请粘贴完整的单条 ED2K 文件链接。');
     const size=link.split('|')[3];
@@ -148,6 +168,7 @@
     const match=norm(name).toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z]{2,12})[-_ ]?(\d{2,7})(?![A-Z0-9])/);
     const code=match ? match[1]+'-'+match[2] : '';
     log((code||'未提取到番号')+' · '+size+' 字节');
+    const libs=await libraries();
     const hit=await scanTasks(link,null,active,p=>log('查询任务第 '+p+' 页…',true));
     if (!active()) return;
     const t=hit.task;
@@ -162,6 +183,7 @@
           const file=f && (Number(f.fid)>0 || Number(f.iv)===1 || Number(f.is_dir)===0);
           const id=file?(f.fid||f.file_id):f?.cid||f?.file_id;
           if (String(id)!==String(t.file_id)) log('任务返回的文件 ID 无法核实。');
+          else if (!await allowedParent(libs,file?f.cid:id)) log('任务文件不在允许目录内或无法确认路径。');
           else if (file) {
             const same=String(f.s??f.file_size)===size;
             log('任务指向文件 · '+(same?'大小一致':'大小不符或未知')+' · '+(code&&codePattern(code).test(norm(f.n||f.file_name))?'番号相符':'文件名可能变化'),false,f.cid);
@@ -172,16 +194,16 @@
     if (!code || !active()) return;
     const results=new Map();
     let partial=false;
-    for (const word of new Set([code,code.replace('-',''),code.replace('-','_')])) {
+    for (const root of libs.ids) for (const word of new Set([code,code.replace('-',''),code.replace('-','_')])) {
       if (!active()) return;
-      log('按番号搜索网盘…',true);
-      const r=await query(filesAPI+'/search',{cid:0,search_value:word,limit:200,offset:0});
+      log('按番号搜索允许的目录…',true);
+      const r=await query(filesAPI+'/search',{cid:root,search_value:word,limit:200,offset:0});
       if (!Array.isArray(r.data)) throw Error('文件搜索返回格式异常。');
       if (r.data.length>=200 || Number(r.count)>r.data.length) partial=true;
       for (const f of r.data) {
         const id=f.fid||f.file_id;
         if (!Number(id) || !codePattern(code).test(norm(f.n||f.file_name))) continue;
-        results.set(String(id),f);
+        if (await inside(root,f.cid)) results.set(String(id),f);
       }
     }
     const exact=[...results.values()].filter(f=>String(f.s??f.file_size)===size);
@@ -198,7 +220,7 @@
     const d=add('dialog');
     function field(tag,text) {const e=add(tag,text);d.append(e);return e;}
     field('h2','115 任务诊断');
-    field('p','只读检查前 20 页任务和网盘搜索结果。链接仅在本地解析，查询会将番号发送给 115。');
+    field('p','只读检查前 20 页任务和允许目录的搜索结果。链接仅在本地解析，查询会将番号发送给 115。');
     const input=field('textarea');input.placeholder='粘贴单条 ED2K 链接';
     const run=field('button','开始检查'),close=field('button','关闭'),status=field('p'),out=field('div');
     close.onclick=()=>d.close();d.onclose=()=>host.remove();
@@ -249,7 +271,7 @@
     if (matches.length !== 1) throw Error('多个视频符合 '+code+'，请在 115 中选择分集。');
     return matches[0];
   }
-  async function resolveVideo(id, code, active, fileOnly=false, expected) {
+  async function resolveVideo(id, code, active, fileOnly=false, expected, root) {
     if (!/^[1-9]\d*$/.test(id)) throw Error('无效的文件 ID。');
     const j = await query(filesAPI+'/get_info', {file_id:id});
     const data = Array.isArray(j.data) ? j.data : [j.data];
@@ -259,6 +281,7 @@
     const file = (f.fid && String(f.fid)!=='0') || Number(f.is_dir)===0 || Number(f.iv)===1;
     const actual = file ? (f.fid || f.file_id) : (f.cid || f.file_id);
     if (String(actual)!==String(id)) throw Error('115 返回的文件 ID 不一致，已停止播放。');
+    if (!await inside(root,file ? f.cid : (String(actual)===root ? root : f.pid ?? f.parent_id))) throw Error('文件不在检索范围内或无法确认目录');
     if (file) return pickVideo([f],code,expected);
     if (fileOnly) throw Error('期待视频文件，实际为目录。');
     return locateInDirectory(id,code,active,expected);
@@ -273,38 +296,59 @@
         throw Error('目录分页响应异常');
       rows.push(...list.data);
       if (list.count == null ? list.data.length < 100 : rows.length >= Number(list.count))
-        return pickVideo(rows,code,expected);
+        return pickVideo(rows.filter(f=>String(f.cid)===String(id)),code,expected);
       if (!list.data.length) break;
     }
     throw Error('目录未能完整读取');
   }
-  async function searchCandidates(code, active) {
+  async function searchCandidates(code, active,root) {
+    root=root || await cloudRoot();
+    const parents=new Map();
     const words = new Set([code,code.replace(/[-_. ]+/g,''),code.replace(/[-_. ]+/g,'_')]);
     const found = new Map();
     for (const word of words) {
       if (!active()) return;
-      const r = await query(filesAPI+'/search',{cid:0,search_value:word,type:4,limit:200,offset:0});
+      const r = await query(filesAPI+'/search',{cid:root,search_value:word,type:4,limit:200,offset:0});
       if (!Array.isArray(r.data) || r.data.length >= 200 || Number(r.count)>r.data.length)
         throw Error('115 搜索结果不完整，已停止自动播放和提交。');
       for (const f of matchingVideos(r.data,code)) {
         const fid = String(f.fid || f.file_id || '');
         if (!/^[1-9]\d*$/.test(fid)) throw Error('搜索结果缺少文件 ID。');
-        found.set(fid,f);
+        const parent=String(f.cid);
+        if (!parents.has(parent)) parents.set(parent,await inside(root,parent));
+        if (parents.get(parent)) found.set(fid,f);
       }
     }
     return found;
   }
-  async function searchDrive(code, active, expected) {
+  async function searchDrive(code, active, expected,root) {
     if (expected==='task') return;
-    const found=await searchCandidates(code,active);
+    const found=await searchCandidates(code,active,root);
     if (!found || !active() || ![...found.values()].some(f=>sameSize(f,expected))) return;
     const candidate = pickVideo([...found.values()],code,expected);
-    const verified = await resolveVideo(candidate.fid || candidate.file_id,code,active,true,expected);
+    const verified = await resolveVideo(candidate.fid || candidate.file_id,code,active,true,expected,root);
     if (!verified || (verified.pc || verified.pick_code)!==(candidate.pc || candidate.pick_code))
       throw Error('搜索结果与文件详情不一致，已停止播放。');
     return verified;
   }
-  async function locateCompleted(id, code, show, active, expected) {
+  async function findSaved(libs,code,active,expected,show,id) {
+    for (const dir of libs.ids) {
+      if (!active()) return;
+      show('正在搜索 '+(dir==='0'?'全盘':dir===libs.root?libs.path:'/云下载')+' · '+code);
+      if (dir===libs.old && id && String(id)!=='0') {
+        try {
+          const linked=await resolveVideo(id,code,active,false,expected,dir);
+          if (linked) return linked;
+        } catch (err) {
+          if (/多个视频|登录/.test(err.message)) throw err;
+        }
+      }
+      const video=await searchDrive(code,active,expected,dir);
+      if (video) return video;
+    }
+  }
+  async function locateCompleted(id, code, show, active, expected,libs) {
+    const root=libs.ids.includes('0')?'0':libs.root;
     let reason;
     for (let attempt=0; attempt<3 && active(); attempt++) {
       if (attempt) {
@@ -313,7 +357,7 @@
         if (!active()) return;
       }
       try {
-        const video = id && String(id)!=='0' && await resolveVideo(id,code,active,false,expected);
+        const video = root && id && String(id)!=='0' && await resolveVideo(id,code,active,false,expected,root);
         if (video) return video;
         reason = '任务暂无文件详情';
       } catch (e) {
@@ -321,17 +365,12 @@
         reason = e.message;
       }
       if (!active()) return;
-      show('正在全盘搜索 '+code+'…');
-      const other = await searchDrive(code,active,expected);
+      const other = await findSaved(libs,code,active,expected,show,id);
       if (other) return other;
     }
-    if (active()) throw Error(reason+'。全盘也未找到可核对的 '+code+'，未重复提交。');
+    if (active()) throw Error(reason+'。'+libs.label+' 内未找到可核对的 '+code+'，未重复提交。');
   }
   const canAdd = () => GM_getValue('allowCloudAdd',false) === true;
-  GM_registerMenuCommand(canAdd() ? '关闭自动云下载' : '开启自动云下载', () => {
-    GM_setValue('allowCloudAdd',!canAdd());
-    location.reload();
-  });
   // Match the site's ltx.added115 storage listener and its "added" change queue.
   // The site owns transport, retries, authentication and cursor updates.
   function markAdded(code) {
@@ -367,45 +406,38 @@
       catch { console.warn('[LTX] 未能完整更新原站已添加记录，请手动核对。'); }
     };
   }
-  GM_registerMenuCommand(GM_getValue('ltx.markOnPlay',true)===false?'开启播放标记已添加':'关闭播放标记已添加',()=>{
-    GM_setValue('ltx.markOnPlay',GM_getValue('ltx.markOnPlay',true)===false);
-    location.reload();
-  });
-
   async function prepare(url, show, active, code, readOnly=false, actor='', accepted=()=>{}, expected='') {
     codePattern(code);
     if (!supportedLink(url)) throw Error('仅支持有效的磁力或 ED2K 链接。');
-    const key = 'ltx.verified.v3.' + code + ':' + (identity(url) || url);
-    const saved = expected==='task'?'':GM_getValue(key, '');
-    if (saved) {
+    const libs=await libraries();
+    let root=libs.root;
+    const cacheKey = () => 'ltx.library.' + (root||'missing') + '.' + code + ':' + (identity(url) || url);
+    const saved = expected==='task'?'':GM_getValue(cacheKey(), '');
+    if (root && saved) {
       show('正在核对已保存的视频…');
       try {
-        const video = await resolveVideo(saved, code,active,true,expected);
+        const video = await resolveVideo(saved, code,active,true,expected,root);
         if (video) return video;
       } catch { /* Retry via task list after file moves or deletions. */ }
     }
     let task = await findTask(url), hash;
     if (!task) {
       if (!active()) return;
-      show('正在全盘搜索 '+code+'…');
-      const existing = await searchDrive(code,active,expected);
+      const existing = await findSaved(libs,code,active,expected,show);
       if (!active()) return;
       if (existing) {
-        GM_setValue(key,String(existing.fid || existing.file_id));
+        if (root && (!libs.old || String(existing.cid)===root)) GM_setValue(cacheKey(),String(existing.fid || existing.file_id));
         return existing;
       }
-      if (readOnly || !canAdd()) throw Error('只读模式：最近任务和网盘搜索都未找到 '+code+'。');
+      if (readOnly || !canAdd()) throw Error('只读模式：'+libs.label+' 内未找到 '+code+'。');
       show('正在提交 115 云下载…');
-      const target = {};
-      if (actor && autoSort()) {
-        show('正在确认首位演员目录 · '+actor);
-        const root = await cloudRoot();
-        const rows = await children(root);
-        if (!active()) return;
-        target.dir = await destination(root,actor,rows);
-        if (!active()) return;
+      if (!root) {
+        root=await ensureLibrary();
+        libs.root=root;
+        if (!libs.ids.includes('0')) { libs.ids.unshift(root); libs.label=libs.path+(libs.old?'、/云下载':''); }
       }
-      const result = await submitTask(url,target.dir);
+      const result=await saveToLibrary(url,root,actor,active,show);
+      if (!result) return;
       if (!result.existed && !readOnly) accepted();
       hash = result.taskHash?.toLowerCase();
       if (result.existed) {
@@ -417,12 +449,16 @@
     for (let i=0; active() && i<90; i++) {
       if (!task) task = await findTask(url,hash);
       if (task) {
-        if (+task.status < 0) throw Object.assign(Error('云下载失败，请从资源列表选择其他版本。'),{failedTask:true});
+        if (+task.status < 0) {
+          const migrated=await findSaved(libs,code,active,expected,show);
+          if (migrated) return migrated;
+          throw Object.assign(Error('云下载失败，请从资源列表选择其他版本。'),{failedTask:true});
+        }
         if (+task.status === 2 || +task.percentDone >= 100) {
           show('下载完成，正在定位视频…');
-          const video = await locateCompleted(task.file_id, code, show, active,expected);
+          const video = await locateCompleted(task.file_id, code, show, active,expected,libs);
           if (video) {
-            GM_setValue(key, String(video.fid || video.file_id || task.file_id));
+            if (root && (!libs.old || String(video.cid)===root)) GM_setValue(cacheKey(), String(video.fid || video.file_id || task.file_id));
             return video;
           }
         } else {
@@ -461,10 +497,18 @@
   const norm = s => String(s || '').normalize('NFKC').trim();
   const validName = s => !!s && s.length<=80 && !/[<>:"/\\|?*\x00-\x1f]/.test(s)
     && !/^(?:\.+|VR|云下载|未知|不明|unknown)$|未知女优/i.test(s);
-  const actorKey = code => 'ltx.first.'+norm(code).toUpperCase().replace(/[-_. ]/g,'');
+  const actorKey = code => 'ltx.first.v2.'+norm(code).toUpperCase().replace(/[-_. ]/g,'');
+  function firstActorLabel(node) {
+    const chip=node.querySelector('.fact-actors .actor-chip');
+    if (!chip) return null;
+    const main=chip.querySelector?.('.actor-chip-main');
+    if (main) return main.querySelector(':scope > span:last-child') || main.lastElementChild;
+    if (chip.querySelector?.('.actor-chip-act')) return null;
+    return chip.lastElementChild;
+  }
   function rememberActor(node,code) {
     const el = node.matches?.('.detail-page')
-      ? node.querySelector('.fact-actors .actor-chip')?.lastElementChild
+      ? firstActorLabel(node)
       : node.querySelector('.who .tag-name');
     const actor = norm(el?.title || el?.textContent);
     if (!code || !validName(actor)) return '';
@@ -508,11 +552,155 @@
     if (hits.length>1 || hits.some(x=>!x.folder)) throw Error('同名冲突，请手动检查。');
     return hits[0];
   }
-  async function cloudRoot() {
-    const root = lookup(await children('0'),'云下载');
-    if (!root) throw Error('根目录中没有找到「云下载」。');
-    return root.id;
+  const configKey='ltx.storage.v31';
+  function settings() {
+    const saved=GM_getValue(configKey);
+    if (saved) return saved;
+    return {mode:'cloud',scope:GM_getValue('ltx.legacyCloud')===false?'only':'both',path:[]};
   }
+  const nameOf=c=>c.mode==='cloud'?'云下载':c.mode==='ltx'?'LTXLIB':'';
+  const displayPath=(c=settings())=>'/'+(nameOf(c)||c.path.map(x=>x.name).join('/'));
+  async function selectedRoot(c,rows) {
+    if (nameOf(c)) return lookup(rows.filter(x=>x.name===nameOf(c)),nameOf(c))?.id;
+    if (c.mode!=='custom'||!Array.isArray(c.path)||!c.path.length) throw Error('请先选择缓存目录。');
+    let id;
+    for (const step of c.path) {
+      if (id) rows=await children(id);
+      if (!rows.some(r=>r.folder && r.id===step.id && r.name===step.name))
+        throw Error('自定义目录已变化或账号已切换，请重新选择缓存目录。');
+      id=step.id;
+    }
+    return id;
+  }
+  async function libraries() {
+    const c=settings(),rows=await children('0'),root=await selectedRoot(c,rows);
+    const path=displayPath(c);
+    if (c.scope==='all') return {root,ids:['0'],label:'全盘',path};
+    const cloud=c.scope==='both'?lookup(rows.filter(x=>x.name==='云下载'),'云下载')?.id:undefined;
+    const old=cloud!==root?cloud:undefined;
+    return {root,old,ids:[root,old].filter(Boolean),label:[root&&path,old&&'/云下载'].filter(Boolean).join('、')||path,path};
+  }
+  async function ensureLibrary() {
+    const c=settings(),rows=await children('0'),root=await selectedRoot(c,rows);
+    if (root) return root;
+    const name=nameOf(c);
+    if (!name || GM_getValue('ltx.createRoot')===false) throw Error('请先在网盘根目录新建 '+name+'，或修改缓存设置。');
+    if (lookup(rows,name)) throw Error('缓存目录名称冲突，请核对大小写。');
+    await write115('add',{pid:'0',cname:name});
+    return cloudRoot();
+  }
+  async function cloudRoot() {
+    const c=settings(),root=await selectedRoot(c,await children('0'));
+    if (!root) throw Error('未找到缓存目录 '+displayPath(c)+'，请先创建。');
+    return root;
+  }
+  const controls=[
+    ['ltx.createRoot','首次下载时自动创建缺失的预设目录',true],
+    ['ltx.bridge','接管原站 115 下载按钮',true],
+    ['allowCloudAdd','播放未命中时自动提交云下载',false],
+    ['archive.new','新任务按首位演员自动建子目录归档',false],
+    ['ltx.markOnPlay','播放时同步原站「已添加」',true],
+    ['ltx.largeFirst','多资源优先大文件',false],
+    ['ltx.switchVersion','默认资源失败后尝试其他版本',false]
+  ];
+  function openSettings() {
+    if (panel?.isConnected) return;
+    const host=panel=document.createElement('div'), shadow=host.attachShadow({mode:'closed'});
+    document.body.append(host);
+    function add(parent,tag,text='') {
+      const el=document.createElement(tag);
+      el.textContent=text;
+      parent.append(el);
+      return el;
+    }
+    add(shadow,'style',`
+      dialog{color-scheme:light dark;background:Canvas;color:CanvasText;font:15px/1.55 system-ui;width:min(460px,84vw);padding:22px;border:0;border-radius:16px;max-height:82vh;overflow:auto;overflow-wrap:anywhere}
+      dialog::backdrop{background:#101821a8} h2,p{margin:0 0 10px} p,small{opacity:.8;font-size:13px}
+      label{display:flex;align-items:center;gap:9px;padding:5px 0} input{accent-color:#078679;width:17px;height:17px}
+      select,button{color:inherit;background:Canvas;border:1px solid #87969a88;border-radius:8px;padding:8px;font:inherit;cursor:pointer}
+      select{flex:1;min-width:0}button{margin:4px 6px 4px 0}button:hover{border-color:#078679}
+      section{max-height:180px;overflow:auto}section button{display:block;text-align:left;width:100%;margin:3px 0}
+      footer{margin-top:12px} footer button:first-child{background:#00776e;color:white;padding:9px 18px}button:disabled{opacity:.5}
+      output{display:block;color:light-dark(#ad3919,#ffac91)}
+    `);
+    const d=add(shadow,'dialog'), draft={...settings()};
+    d.onclose=()=>host.remove();
+    add(d,'h2','115 播放助手设置');
+    add(d,'p','新下载和整理使用所选目录。切换目录不会移动旧文件。');
+    function select(label,key,items) {
+      const el=add(add(d,'label',label),'select');
+      for (const [value,text] of items) add(el,'option',text).value=value;
+      el.value=draft[key];
+      el.onchange=()=>{draft[key]=el.value; render();};
+    }
+    select('缓存目录','mode',[['cloud','云下载'],['ltx','LTXLIB'],['custom','自定义已有目录']]);
+    const picker=add(d,'div'), path=add(picker,'strong'), nav=add(picker,'div'), folders=add(picker,'section');
+    const browse=add(nav,'button','从根目录选择'),up=add(nav,'button','上一级'),choose=add(nav,'button','选用当前目录');
+    let trail=[],ticket=0;
+    function render() {
+      ticket++;
+      save.disabled=false;
+      picker.hidden=draft.mode!=='custom';
+      path.textContent=draft.path.length?'已选 /'+draft.path.map(x=>x.name).join('/'):'尚未选择目录';
+      folders.replaceChildren();
+      up.hidden=choose.hidden=true;
+      error.textContent='';
+    }
+    async function visit(next) {
+      const token=++ticket;
+      save.disabled=true;
+      up.hidden=choose.hidden=true;
+      folders.textContent='读取中…';
+      try {
+        const rows=await children(next.at(-1)?.id||'0');
+        if (ticket!==token || !d.open) return;
+        trail=next;
+        folders.replaceChildren();
+        add(folders,'small','浏览 /'+trail.map(x=>x.name).join('/'));
+        choose.hidden=up.hidden=!trail.length;
+        const dirs=rows.filter(x=>x.folder);
+        for (const {name,id} of dirs) add(folders,'button','📁 '+name).onclick=()=>visit([...trail,{name,id}]);
+        if (!dirs.length) add(folders,'p','没有下级目录');
+        folders.scrollTop=0;
+      } catch(e) { if (ticket===token) folders.textContent=e.message; save.disabled=false; }
+    }
+    browse.onclick=()=>visit([]);
+    up.onclick=()=>visit(trail.slice(0,-1));
+    choose.onclick=()=>{draft.path=trail;render();};
+    select('检索范围','scope',[['only','仅缓存目录'],['both','缓存目录优先，再查云下载'],['all','全盘检索']]);
+    add(d,'p','包含子目录。全盘检索仅影响查找，不改变下载和整理位置。');
+    const inputs=controls.map(([key,label,def])=>{
+      const row=add(d,'label'), box=add(row,'input');
+      box.type='checkbox';
+      box.checked=GM_getValue(key,def)??def;
+      add(row,'span',label);
+      return [key,box];
+    });
+    add(d,'p','接管下载时请停用旧下载插件。Shift 点击播放只查询。');
+    const error=add(d,'output'),footer=add(d,'footer'),save=add(footer,'button','保存并刷新');
+    add(footer,'button','取消').onclick=()=>d.close();
+    save.onclick=async e=>{
+      if (!e.isTrusted || save.disabled) return;
+      save.disabled=true;
+      const previous=ticket;
+      const config={...draft};
+      try {
+        if (config.mode==='custom') {
+          if (!config.path.length) throw Error('请先选用一个已有目录。');
+          await selectedRoot(config,await children('0'));
+        }
+        if (!d.open || ticket!==previous) return;
+        for (const [key,box] of inputs) GM_setValue(key,box.checked);
+        GM_setValue(configKey,config);
+        d.close();
+        location.reload();
+      } catch(err) { error.textContent=err.message; }
+      finally { if (ticket===previous) save.disabled=false; }
+    };
+    render();
+    d.showModal();
+  }
+  GM_registerMenuCommand('播放助手设置 · 缓存目录与检索',openSettings);
   async function write115(action,fields) {
     if (!['move','add'].includes(action)) throw Error('未知整理操作。');
     const result = await request115(filesAPI+'/'+action,fields,true);
@@ -551,9 +739,9 @@
     const detail = page.querySelector('.detail-page');
     const actual = norm(detail?.querySelector('.code-pill:not(.done) span')?.textContent).toUpperCase();
     if (!actual || actorKey(actual)!==actorKey(code)) return null;
-    const first = detail.querySelector('.fact-actors .actor-chip');
+    const first = firstActorLabel(detail);
     if (!first) return null;
-    const name = norm(first.lastElementChild?.textContent);
+    const name = norm(first.textContent);
     return validName(name) ? name : '';
   }
   function missingGroups(cards) {
@@ -613,8 +801,8 @@
       button{padding:9px 16px;background:#00776e;color:white;border:0;border-radius:8px;margin:12px 10px 0 0;cursor:pointer}button:disabled{opacity:.5}
     `);
     const d = add(shadow,'dialog');
-    add(d,'h2','整理云下载');
-    const info = add(d,'p','正在读取云下载第一层…');
+    add(d,'h2','整理 '+displayPath());
+    const info = add(d,'p','正在读取 '+displayPath()+' 第一层…');
     const list = add(d,'section');
     const status = add(d,'p');
     const lookupBtn = add(d,'button','从原站补查');
@@ -687,7 +875,7 @@
         try {
           const choices=cards.filter(c=>c.box.checked).map(c=>({...c,actor:norm(c.input.value)}));
           if (!choices.length || choices.some(c=>!validName(c.actor))) throw Error('请勾选项目并补齐演员名。');
-          const labels=choices.map(c=>c.item.name+' → '+(lookup(rows,c.actor)?'':'[新建] ')+'云下载 / '+c.actor);
+          const labels=choices.map(c=>c.item.name+' → '+(lookup(rows,c.actor)?'':'[新建] ')+displayPath()+' / '+c.actor);
           lookupBtn.remove();
           list.replaceChildren();
           choices.forEach((c,i)=>{c.result=add(list,'p',labels[i]);});
@@ -698,7 +886,7 @@
             next.disabled=true;
             let ok=0;
             try {
-              if (await cloudRoot()!==root) throw Error('云下载目录已变化');
+              if (await cloudRoot()!==root) throw Error('缓存目录已变化');
               for (const c of choices) {
                 if (!d.open) break;
                 status.textContent='处理中，关闭后停止后续项目。';
@@ -712,25 +900,11 @@
       };
     } catch(err) { info.textContent=err.message; }
   }
-  const autoSort = ()=>GM_getValue('archive.new',false)===true;
-  GM_registerMenuCommand('整理云下载 · 预览',preview);
-  GM_registerMenuCommand(autoSort()?'关闭新任务自动归档':'开启新任务自动归档',()=>{
-    GM_setValue('archive.new',!autoSort());
-    location.reload();
-  });
-
+  const autoSort = ()=>(GM_getValue('archive.new')??false)===true;
+  GM_registerMenuCommand('整理缓存目录 · 预览',preview);
   const pickerSelector='dialog[aria-labelledby="resource-picker-title"]';
   const largeFirst=()=>GM_getValue('ltx.largeFirst',false)===true;
   const retryVersion=()=>GM_getValue('ltx.switchVersion',false)===true;
-  function option(key,label,on) {
-    GM_registerMenuCommand((on()?'关闭':'开启')+label,()=>{
-      GM_setValue(key,!on());
-      location.reload();
-    });
-  }
-  option('ltx.largeFirst','优先大文件',largeFirst);
-  option('ltx.switchVersion','失败后换一个资源',retryVersion);
-
   function versionSize(url) {
     if (!/^ed2k:/i.test(url)) return 'task';
     const bytes=url.split('|')[3];
@@ -783,7 +957,13 @@
     button.textContent='查询中…';
     try {
       codePattern(code);
-      const found=await searchCandidates(code,active);
+      const libs=await libraries();
+      const found=new Map();
+      for (const dir of libs.ids) {
+        if (!active()) return;
+        const matches=await searchCandidates(code,active,dir);
+        if (matches) for (const [id,f] of matches) found.set(id,f);
+      }
       if (!active()) return;
       for (const item of resources(d)) {
         const same=[...found.values()].some(f=>sizeRank(item.label)>0 && displaySize(f.s??f.file_size??f.size)===item.label);
@@ -898,6 +1078,93 @@
       a.click();
     } catch (e) { show(e.message); }
   }
+  // Playback and explicit site downloads share the same directory policy.
+  const submitting=new Map();
+  async function saveToLibrary(url,root,actor,active,show) {
+    const key=identity(url)||url;
+    if (submitting.has(key)) throw Error('此链接正在提交，请稍后查看。');
+    const token={};
+    submitting.set(key,token);
+    try {
+      let dir=root;
+      if (validName(actor) && autoSort()) {
+        show('正在确认首位演员目录 · '+actor);
+        const rows=await children(root);
+        if (!active()) return;
+        dir=await destination(root,actor,rows);
+      }
+      if (!active()) return;
+      if (await cloudRoot()!==root || !await inside(root,dir)) throw Error('缓存目录已变化，未提交。');
+      if (active()) return await submitTask(url,dir);
+    } finally {
+      submitting.delete(key);
+    }
+  }
+
+  // The site sends one link per request, including in its sequential batch loop.
+  function installDownloadBridge() {
+    const data=document.documentElement.dataset;
+    if (Number(data.ltx115)>0) return;
+    let single, batch;
+    document.addEventListener('click',e=>{
+      if (!e.isTrusted) return;
+      const button=e.target.closest?.('button');
+      if (!button) return;
+      if (button.matches('dialog[aria-labelledby="batch-title"] .option.primary')) {
+        const count=Number(button.textContent.match(/\d+/)?.[0]);
+        batch={left:Math.min(count||1,500),until:Date.now()+1500};
+        single=null;
+        return;
+      }
+      if (!button.matches('.card .add-btn, .res-btn.add-btn, .res-row .add-act')) return;
+      const code=codeFor(button);
+      const node=button.closest('.card[data-code], .detail-page');
+      const actor=code && node ? rememberActor(node,code) : '';
+      single={code,actor,until:Date.now()+1500};
+    },true);
+
+    async function handle(req,test) {
+      if (String(req.target?.type??'115')!=='115') throw Error('助手只接管 115，请在下载设置选择 115。');
+      if (test) {
+        await cloudRoot();
+        return {ok:true,msg:'已找到 '+displayPath()};
+      }
+      if (!Array.isArray(req.urls) || req.urls.length!==1 || !supportedLink(req.urls[0]))
+        throw Error('需要一条有效的 ED2K 或磁力链接。');
+      const link=req.urls[0];
+      const click=single && single.until>=Date.now()?single:null;
+      single=null;
+      const group=!click && batch?.left>0 && batch.until>=Date.now()?batch:null;
+      if (!click && !group) throw Error('请通过页面下载按钮提交。');
+      if (group) { group.left--; group.until=0; }
+      const name=/^ed2k:/i.test(link)?link.split('|')[2]:new URL(link).searchParams.get('dn');
+      let decoded=name||'';
+      try { decoded=decodeURIComponent(decoded); } catch {}
+      const fromName=candidate({name:decoded,folder:false});
+      const code=click?.code || fromName?.code;
+      const actor=click?.actor || (code && GM_getValue(actorKey(code),''));
+      const deadline=Date.now()+26000;
+      const result=await saveToLibrary(link,await ensureLibrary(),actor,()=>Date.now()<deadline,()=>{});
+      if (!result) throw Error('目录查询超时，未提交。');
+      if (group && group===batch) group.until=Date.now()+3000;
+      return {ok:true,existed:!!result.existed,msg:result.existed?'115 已有任务':'已提交至 '+displayPath()};
+    }
+    for (const kind of ['add','test']) {
+      document.addEventListener('ltx115:'+kind,async e=>{
+        if (data.ltx115!=='1' || typeof e.detail!=='string') return;
+        let req;
+        try {req=JSON.parse(e.detail);} catch {return;}
+        if (!/^r\d+$/.test(req?.id)) return;
+        let result;
+        try {result=await handle(req,kind==='test');}
+        catch(err){result={ok:false,stop:true,msg:err.message || '115 提交失败'};}
+        document.dispatchEvent(new CustomEvent('ltx115:result',{detail:JSON.stringify({id:req.id,...result})}));
+      });
+    }
+    data.ltx115='1';
+  }
+
+  if (GM_getValue('ltx.bridge')!==false) installDownloadBridge();
   function decorate() {
     indexPage();
     decoratePicker();
@@ -907,7 +1174,7 @@
       b.type = 'button';
       b.className = 'ltx-play';
       b.textContent = '▶ 播放';
-      b.title = !canAdd() ? '只读播放 · 查询已有任务和网盘文件' : '通过 115 播放，按住 Shift 点击只查询，否则未命中会提交云下载';
+      b.title = !canAdd() ? '只读播放 · 仅查询允许的目录' : '通过 115 播放，按住 Shift 点击只查询，否则未命中会提交云下载';
       b.style.cssText = 'border:none;border-radius:8px;background:#007c72;color:white;font:600 13px system-ui;padding:6px 9px;cursor:pointer;white-space:nowrap;flex-shrink:0';
       b.onclick = e => { e.stopPropagation(); if (e.isTrusted) play(copy,e.shiftKey); };
       if (copy.matches('.copy-act')) {
