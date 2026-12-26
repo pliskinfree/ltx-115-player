@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LTX · 115 播放助手
 // @namespace    ltx-115
-// @version      3.1.0-beta.1
+// @version      3.1.0-beta.2
 // @description  接管原站 115 下载按钮并支持播放，可选择缓存目录、检索范围和演员归档。
 // @author       pliskinfree
 // @license      MIT
@@ -18,6 +18,7 @@
 // @grant        unsafeWindow
 // @connect      webapi.115.com
 // @connect      clouddownload.115.com
+// @connect      raw.githubusercontent.com
 // @run-at       document-end
 // ==/UserScript==
 
@@ -594,6 +595,115 @@
     if (!root) throw Error('未找到缓存目录 '+displayPath(c)+'，请先创建。');
     return root;
   }
+  const project='https://github.com/pliskinfree/ltx-115-player';
+  const raw='https://raw.githubusercontent.com/pliskinfree/ltx-115-player/';
+  const manifest=raw+'main/update.json';
+  const currentVersion='3.1.0-beta.2';
+  const day=86400000;
+  function versionParts(v) {
+    const m=typeof v==='string' && /^(\d{1,8})\.(\d{1,8})\.(\d{1,8})(?:-beta\.(\d{1,8}))?$/.exec(v);
+    if (!m) throw Error('版本号格式异常');
+    return [+m[1],+m[2],+m[3],m[4]===undefined?Infinity:+m[4]];
+  }
+  function newer(a,b) {
+    const x=versionParts(a),y=versionParts(b);
+    const i=x.findIndex((n,j)=>n!==y[j]);
+    return i>=0 && x[i]>y[i];
+  }
+  let pendingUpdate, notice;
+  function fetchUpdate() {
+    if (pendingUpdate) return pendingUpdate;
+    pendingUpdate=new Promise((resolve,reject)=>{
+      const fail=()=>reject(Error('无法检查更新，请稍后重试或查看 GitHub。'));
+      GM_xmlhttpRequest({
+        method:'GET',url:manifest,anonymous:true,timeout:10000,nocache:true,redirect:'error',
+        onabort:fail,onerror:fail,ontimeout:fail,
+        onload(r) {
+          try {
+            if (r.status!==200 || (r.finalUrl && r.finalUrl!==manifest) || r.responseText.length>8192) return fail();
+            const {version,notes}=JSON.parse(r.responseText);
+            if (!Array.isArray(notes) || !notes.every(n=>typeof n==='string')) return fail();
+            const fresh=newer(version,currentVersion);
+            GM_setValue('ltx.update.checked',Date.now());
+            resolve(fresh?{version,notes:notes.slice(0,5).map(n=>n.slice(0,120))}:null);
+          } catch { fail(); }
+        }
+      });
+    }).finally(()=>{pendingUpdate=null;});
+    return pendingUpdate;
+  }
+  function updateLink(add,parent,label,url) {
+    const a=add(parent,'a',label);
+    a.href=url;
+    a.target='_blank';
+    a.rel='noopener noreferrer';
+    return a;
+  }
+  function updateCard(add,box,{version,notes},close) {
+    box.replaceChildren();
+    add(box,'strong','发现新版本 · '+currentVersion+' → '+version);
+    const list=add(box,'ul');
+    for (const note of notes) add(list,'li',note);
+    updateLink(add,box,'立即更新',raw+'v'+version+'/ltx-player.user.js');
+    updateLink(add,box,'更新日志',project+'/releases/tag/v'+version);
+    const actions=add(box,'div');
+    add(actions,'button','稍后提醒').onclick=()=>{
+      GM_setValue('ltx.update.later',{version,until:Date.now()+day});
+      close();
+    };
+    add(actions,'button','跳过此版本').onclick=()=>{
+      GM_setValue('ltx.update.skip',version);
+      close();
+    };
+  }
+  function updateSettings(add,d) {
+    const area=add(d,'div');
+    add(area,'small','当前版本 '+currentVersion+' ');
+    const btn=add(area,'button','检查更新');
+    updateLink(add,area,'GitHub 项目',project);
+    const result=add(area,'div');
+    btn.onclick=async()=>{
+      btn.disabled=true;
+      result.textContent='正在检查…';
+      try {
+        const fresh=await fetchUpdate();
+        if (!d.open) return;
+        notice?.remove();
+        if (fresh) updateCard(add,result,fresh,()=>result.replaceChildren());
+        else result.textContent='当前已是最新版本。';
+      } catch(e) { result.textContent=e.message; }
+      finally { btn.disabled=false; }
+    };
+  }
+  async function autoUpdate() {
+    if (document.hidden || GM_getValue('ltx.update.enabled')===false || notice?.isConnected) return;
+    const now=Date.now(),last=Number(GM_getValue('ltx.update.checked',0)||0);
+    if (now>=last && now-last<day) return;
+    GM_setValue('ltx.update.checked',now);
+    try {
+      const fresh=await fetchUpdate(), later=GM_getValue('ltx.update.later');
+      if (!fresh || GM_getValue('ltx.update.enabled')===false || GM_getValue('ltx.update.skip')===fresh.version) return;
+      if (later?.version===fresh.version && later.until>Date.now()) return;
+      const host=notice=document.createElement('div');
+      const shadow=host.attachShadow({mode:'closed'});
+      function add(parent,tag,text='') {
+        const node=document.createElement(tag);
+        node.textContent=text;
+        parent.append(node);
+        return node;
+      }
+      add(shadow,'style',`
+        aside{position:fixed;right:16px;bottom:16px;z-index:2147483646;width:min(360px,calc(100vw - 72px));max-height:70vh;overflow:auto;padding:18px;background:#162332;color:#f4f8fb;font:14px/1.6 system-ui;border:1px solid #405466;border-radius:14px;box-shadow:0 8px 38px #0005;overflow-wrap:anywhere}
+        ul{padding-left:20px;color:#cedce6}a{color:#83dcd2;margin-right:14px}a:first-of-type{background:#00776e;color:white;padding:6px 12px;border-radius:7px;text-decoration:none}
+        button{background:none;border:0;padding:0;color:#c0ccda;margin:16px 16px 0 0;cursor:pointer}button:hover{text-decoration:underline}
+      `);
+      const box=add(shadow,'aside');
+      box.setAttribute('role','status');
+      updateCard(add,box,fresh,()=>host.remove());
+      document.body.append(host);
+    } catch { /* Network failures must not interrupt playback. */ }
+  }
+
   const controls=[
     ['ltx.createRoot','首次下载时自动创建缺失的预设目录',true],
     ['ltx.bridge','接管原站 115 下载按钮',true],
@@ -601,7 +711,8 @@
     ['archive.new','新任务按首位演员自动建子目录归档',false],
     ['ltx.markOnPlay','播放时同步原站「已添加」',true],
     ['ltx.largeFirst','多资源优先大文件',false],
-    ['ltx.switchVersion','默认资源失败后尝试其他版本',false]
+    ['ltx.switchVersion','默认资源失败后尝试其他版本',false],
+    ['ltx.update.enabled','每天检查 GitHub 并在站内提醒更新',true]
   ];
   function openSettings() {
     if (panel?.isConnected) return;
@@ -621,6 +732,7 @@
       select{flex:1;min-width:0}button{margin:4px 6px 4px 0}button:hover{border-color:#078679}
       section{max-height:180px;overflow:auto}section button{display:block;text-align:left;width:100%;margin:3px 0}
       footer{margin-top:12px} footer button:first-child{background:#00776e;color:white;padding:9px 18px}button:disabled{opacity:.5}
+      a{color:light-dark(#006b62,#83dcd2);margin-right:12px} ul{padding-left:20px}
       output{display:block;color:light-dark(#ad3919,#ffac91)}
     `);
     const d=add(shadow,'dialog'), draft={...settings()};
@@ -677,6 +789,7 @@
       return [key,box];
     });
     add(d,'p','接管下载时请停用旧下载插件。Shift 点击播放只查询。');
+    updateSettings(add,d);
     const error=add(d,'output'),footer=add(d,'footer'),save=add(footer,'button','保存并刷新');
     add(footer,'button','取消').onclick=()=>d.close();
     save.onclick=async e=>{
@@ -1189,5 +1302,7 @@
     if (!frame) frame = requestAnimationFrame(()=>{ frame=0; decorate(); });
   }).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["open"]});
   decorate();
+  autoUpdate();
+  document.addEventListener('visibilitychange',()=>{ if (!document.hidden) autoUpdate(); });
 
 })();

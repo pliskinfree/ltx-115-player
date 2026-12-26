@@ -2,13 +2,24 @@
 
 在 Jasna-LTX 的作品卡片上点击 **▶ 播放**，从自己的 115 网盘查找对应视频，在独立窗口打开官方播放器。支持接管原站 115 下载按钮、自选缓存目录和按首位演员归档。
 
-## [⬇ 直接安装 3.1.0 Beta 1 预览版](https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/ltx-player.user.js)
+## [⬇ 直接安装 3.1.0 Beta 2 预览版](https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/ltx-player.user.js)
 
-[备用安装 · jsDelivr](https://cdn.jsdelivr.net/gh/pliskinfree/ltx-115-player@v3.1.0-beta.1/ltx-player.user.js)　·　[版本下载](https://github.com/pliskinfree/ltx-115-player/releases)　·　[查看源码](./ltx-player.user.js)　·　[反馈问题](https://github.com/pliskinfree/ltx-115-player/issues)
+[备用安装 · jsDelivr](https://cdn.jsdelivr.net/gh/pliskinfree/ltx-115-player@v3.1.0-beta.2/ltx-player.user.js)　·　[版本下载](https://github.com/pliskinfree/ltx-115-player/releases)　·　[查看源码](./ltx-player.user.js)　·　[反馈问题](https://github.com/pliskinfree/ltx-115-player/issues)
 
 1. 在 Chrome 安装并启用 [Tampermonkey](https://www.tampermonkey.net/) 或 [脚本猫](https://scriptcat.org/)，按管理器提示允许用户脚本运行。
 2. 点击上方「直接安装预览版」，核对名称和权限后确认安装。若只看到源码，可复制全文，在管理器里新建脚本并保存。
 3. 在同一浏览器配置中登录 115，刷新资源库。找一部网盘里已有的作品，按住 **Shift** 点击播放。请允许本站打开播放小窗，并保持原页面开启。
+
+## 版本提醒 · 3.1.0 Beta 2
+
+打开原站或切回标签页时，助手默认每 24 小时检查一次 GitHub。发现新版本后，右下角显示版本号和更新摘要。
+
+- **立即更新**　打开对应版本的安装链接，请在脚本管理器中核对版本和权限。更新后刷新原站页面。
+- **稍后提醒**　24 小时内不再提醒该版本。**跳过此版本** 会一直忽略该版本，后续新版仍会提示。
+- **检查更新**　在「播放助手设置 · 缓存目录与检索」底部查看当前版本、手动检查或进入 GitHub。手动检查不受提醒间隔和跳过设置限制。
+- **关闭提醒**　取消勾选「每天检查 GitHub 并在站内提醒更新」并保存。脚本管理器自身的自动更新仍由管理器控制。
+
+首次升级到 Beta 2 时，管理器可能提示允许连接 `raw.githubusercontent.com`。旧版没有站内提醒，请通过页面顶部的安装链接或脚本管理器升级一次。
 
 ## 从旧版升级
 
@@ -53,7 +64,8 @@
 ## 隐私与限制
 
 - 仅运行于 `https://ltxlib.dpdns.org/*`，通过页面的复制按钮获得所选链接。脚本临时接管该次复制操作，不读取剪贴板历史。原站可能记录复制行为。
-- 跨域请求仅面向 `webapi.115.com` 和 `clouddownload.115.com`，使用已有登录状态。查询会向 115 发送番号，提交任务时会发送资源链接。文件 ID、自定义目录路径、演员映射和偏好保存在用户脚本管理器内。
+- 网盘请求仅面向 `webapi.115.com` 和 `clouddownload.115.com`，使用已有登录状态。查询会向 115 发送番号，提交任务时会发送资源链接。文件 ID、自定义目录路径、演员映射和偏好保存在用户脚本管理器内。
+- 版本检查匿名请求本仓库的 [update.json](./update.json)，不附带网盘凭据、番号、播放记录或目录配置。网络异常不会阻止播放。
 - 用户脚本可修改原站本地标记和同步队列。可在设置中关闭「播放时同步原站『已添加』」。整理、播放和标记功能依赖第三方页面结构与接口，可能随网站变化失效。
 - 播放需要相应的网盘权限和可播放文件。转码时间、文件改名、搜索索引延迟和浏览器自动播放限制都会影响体验。
 - 本项目为非官方工具，不附带视频、资源列表或账号。请仅处理有权使用的内容并遵守相关服务条款。反馈问题时请隐去账号、Cookie、文件标识、链接与私人目录。
@@ -68,3 +80,5 @@ node test.cjs
 ```
 
 [MIT 许可证](./LICENSE) · [更新记录](./CHANGELOG.md)
+
+发布新版时，请同步更新脚本头部的版本号、脚本中的 `currentVersion`、`update.json` 和安装链接。发布标签使用 `v` 加版本号，确保提醒中的安装链接可用。

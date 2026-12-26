@@ -27,7 +27,7 @@ const ctx = {
     o.onload({status:200,responseText:JSON.stringify(replies.shift())});
   }
 };
-vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{canAdd,autoSort,settings,libraries,ensureLibrary,openSettings,prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks,play});})();',ctx);
+vm.runInNewContext(src.split('  function decorate()')[0]+'Object.assign(globalThis,{newer,currentVersion,autoUpdate,fetchUpdate,canAdd,autoSort,settings,libraries,ensureLibrary,openSettings,prepare,identity,selectedLink,parse115,findTask,pickVideo,codeFor,rememberActor,candidate,moveOne,cloudRoot,children,lookupActor,detailActor,missingGroups,fillActor,makeMarker,supportedLink,submitTask,request115,diagnose,scanTasks,play});})();',ctx);
 const key='ltx.storage.v31';
 function resetLibrary() {
   cache.clear();
@@ -398,6 +398,7 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   const elements=[];
   class Element {
     constructor(tag){this.tag=tag;this.children=[];elements.push(this);}
+    setAttribute(k,v){this[k]=v}
     append(el){this.children.push(el)}
     replaceChildren(){this.children=[]}
     attachShadow(){return new Element('shadow')}
@@ -436,6 +437,63 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   replies.push({cid:root,data:[{cid:'777',pid:root,n:'电影'}]});
   await assert.rejects(ctx.cloudRoot(),/重新选择/);
   assert.equal(replies.length,0);
+  const manifest=JSON.parse(fs.readFileSync(__dirname+'/update.json','utf8'));
+  assert.equal(ctx.currentVersion,manifest.version);
+  assert.equal(src.match(/@version\s+(\S+)/)[1],ctx.currentVersion);
+  assert.ok(ctx.newer('3.1.0-beta.10','3.1.0-beta.9'));
+  assert.ok(ctx.newer('3.1.0','3.1.0-beta.10'));
+  assert.ok(!ctx.newer('3.1.0-beta.10','3.1.0'));
+  assert.throws(()=>ctx.newer('3.1.0/evil',ctx.currentVersion));
+  cache.clear();
+  let checks=0,remote=manifest;
+  ctx.GM_xmlhttpRequest=o=>{
+    assert.equal(o.url,'https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/update.json');
+    assert.equal(o.method,'GET');
+    assert.equal(o.anonymous,true);
+    checks++;
+    if (!remote) return o.onerror();
+    o.onload({status:200,responseText:JSON.stringify(remote)});
+  };
+  await ctx.autoUpdate();
+  await ctx.autoUpdate();
+  assert.equal(checks,1);
+  assert.equal(elements.filter(e=>e.tag==='aside').length,0);
+  const nextDay=()=>cache.delete('ltx.update.checked');
+  remote={version:'3.2.0-beta.1',notes:['<b>plain text</b>'],url:'https://example.org/'};
+  nextDay();
+  await ctx.autoUpdate();
+  assert.equal(elements.findLast(e=>e.tag==='li').textContent,remote.notes[0]);
+  assert.equal(elements.findLast(e=>e.textContent==='立即更新').href,'https://raw.githubusercontent.com/pliskinfree/ltx-115-player/v3.2.0-beta.1/ltx-player.user.js');
+  click('稍后提醒');
+  nextDay();
+  await ctx.autoUpdate();
+  assert.equal(elements.filter(e=>e.tag==='aside').length,1);
+  cache.get('ltx.update.later').until=0;
+  nextDay();
+  await ctx.autoUpdate();
+  click('跳过此版本');
+  nextDay();
+  await ctx.autoUpdate();
+  assert.equal(elements.filter(e=>e.tag==='aside').length,2);
+  remote.version='3.2.0';
+  nextDay();
+  await ctx.autoUpdate();
+  assert.equal(elements.filter(e=>e.tag==='aside').length,3);
+  click('跳过此版本');
+  nextDay();
+  cache.set('ltx.update.enabled',false);
+  const previousChecks=checks;
+  await ctx.autoUpdate();
+  assert.equal(checks,previousChecks);
+  ctx.openSettings();
+  await click('检查更新');
+  assert.equal(checks,previousChecks+1);
+  assert.equal(elements.findLast(e=>e.textContent==='立即更新').href,'https://raw.githubusercontent.com/pliskinfree/ltx-115-player/v3.2.0/ltx-player.user.js');
+  remote=null;
+  cache.clear();
+  await ctx.autoUpdate();
+  await assert.rejects(ctx.fetchUpdate(),/无法检查/);
+  console.log('PASS: release metadata, beta ordering, daily throttle, reminders, skip, manual override, fixed URL, network failure');
   console.log('PASS: settings panel, nested picker, stale ID, creation disabled, cloud deduplication, global read and scoped downloads');
   console.log('PASS: site bridge, trusted click, first actor, chosen version, duplicate, sequential batch, rejected task and unsupported client');
   console.log('PASS: new actor controls, private root, nested folders, outside task/cache, no fallback after missing root');
