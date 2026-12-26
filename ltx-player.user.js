@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         LTX · 115 播放助手
 // @namespace    ltx-115
-// @version      3.1.0-beta.2
-// @description  接管原站 115 下载按钮并支持播放，可选择缓存目录、检索范围和演员归档。
+// @version      3.2.0-beta.1
+// @description  LTX 云播放助手预览版。默认使用 115，可在设置中切换至 PikPak。
 // @author       pliskinfree
 // @license      MIT
 // @homepageURL  https://github.com/pliskinfree/ltx-115-player
@@ -10,6 +10,9 @@
 // @updateURL    https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/ltx-player.user.js
 // @downloadURL  https://raw.githubusercontent.com/pliskinfree/ltx-115-player/main/ltx-player.user.js
 // @match        https://ltxlib.dpdns.org/*
+// @match        https://mypikpak.com/drive/all*
+// @grant        GM_listValues
+// @grant        GM_deleteValue
 // @noframes
 // @grant        GM_registerMenuCommand
 // @grant        GM_getValue
@@ -24,6 +27,479 @@
 
 (() => {
   'use strict';
+  const providerKey='ltx.cloud.provider';
+  const provider=()=>GM_getValue(providerKey)==='pikpak'?'pikpak':'115';
+  const usePik=provider()==='pikpak';
+  function notifyCloud(text){
+    const hint=document.createElement('div');
+    hint.style.cssText='position:fixed;bottom:24px;right:24px;background:#15283b;color:white;z-index:2147483647;padding:14px;border-radius:10px;font:15px system-ui';
+    hint.textContent=text;
+    document.body.append(hint);
+    setTimeout(()=>hint.remove(),5000);
+  }
+  function sameProvider(){
+    if(usePik===(provider()==='pikpak')) return true;
+    notifyCloud('网盘设置已变化，请刷新页面后重试。');
+    return false;
+  }
+  const norm=s=>String(s||'').normalize('NFKC').trim();
+  const pickerSelector='dialog[aria-labelledby="resource-picker-title"]';
+  function supportedLink(value) {
+    if (typeof value!=='string' || value.length>16384 || /[\x00-\x1f\x7f]/.test(value)) return false;
+    if (/^magnet:\?/i.test(value)) {
+      return new URL(value).searchParams.getAll('xt').some(xt=>
+        /^urn:(?:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})|btmh:1220[a-f0-9]{64})$/i.test(xt));
+    }
+    const [scheme,type,name,size,digest,...options] = value.split('|');
+    return scheme.toLowerCase()==='ed2k://' && type==='file' && !!name &&
+      /^\d+$/.test(size) && /^[a-f\d]{32}$/i.test(digest) &&
+      options.every(part=>!part || part==='/' || /^[hs]=\S+$/i.test(part));
+  }
+  function codeFor(copy) {
+    const raw = pickerCode(copy.closest(pickerSelector)) || copy.closest('[data-code]')?.dataset.code ||
+      copy.closest('.hero-info')?.querySelector('.code-pill:not(.done) span')?.textContent;
+    return String(raw || '').normalize('NFKC').trim().toUpperCase();
+  }
+  function codePattern(code) {
+    if (!/^[A-Z0-9]+(?:[-_. ]+[A-Z0-9]+)*$/.test(code || '') || !/[0-9]/.test(code))
+      throw Error('无法确认当前番号，请从带番号的卡片重试。');
+    const parts = code.split(/[-_. ]+/);
+    if (parts.length === 1 && /^[A-Z]+\d+$/.test(code))
+      parts.splice(0,1,...code.match(/[A-Z]+|\d+/g));
+    return new RegExp('(?:^|[^A-Z0-9])'+parts.join('[-_. ]*')+'(?=$|[^A-Z0-9])','i');
+  }
+  function selectedLink(button) {
+    const c = unsafeWindow.navigator.clipboard;
+    if (!c) throw Error('浏览器不支持此复制入口。');
+    const before = Object.getOwnPropertyDescriptor(c,'writeText');
+    let link;
+    Object.defineProperty(c,'writeText',{configurable:true,value:text => {
+      if (supportedLink(text)) link = text;
+    }});
+    try { button.click(); }
+    finally {
+      if (before) Object.defineProperty(c,'writeText',before);
+      else delete c.writeText;
+    }
+    if (!link) throw Error('未取得链接，请确认资源可用或刷新页面。');
+    return link;
+  }
+  function pickerCode(dialog) {
+    return norm(dialog?.querySelector?.('.code-badge')?.textContent).toUpperCase();
+  }
+  function createPikPak(){
+    const prefix='ltx.pp.1.';
+    const root='/drive/all';
+    function button(text,fn) {
+      const b=document.createElement('button');
+      b.type='button';
+      b.textContent=text;
+      b.style.cssText='background:#3166eb;color:white;border:none;border-radius:7px;padding:6px 9px;cursor:pointer;margin:3px;font:600 13px system-ui';
+      b.onclick=e=>{e.stopPropagation();if(e.isTrusted) fn(e);};
+      return b;
+    }
+    function launch(copy,b,readOnly,downloadOnly=false) {
+      try {
+        const code=codeFor(copy);
+        codePattern(code);
+        const link=selectedLink(copy);
+        const id=crypto.randomUUID(),key=prefix+id;
+        GM_setValue(key,{link,code,readOnly,autoSubmit:!readOnly&&(downloadOnly||enabled('submit')),downloadOnly,autoPlay:!downloadOnly&&enabled('play'),until:Date.now()+90000});
+        setTimeout(()=>GM_deleteValue(key),91000);
+        const w=window.open('about:blank','_blank');
+        if(!w){GM_deleteValue(key);throw Error('请允许弹窗');}
+        w.opener=null;
+        w.location.replace('https://mypikpak.com'+root+'#ltxpp-'+id);
+      } catch(e) {
+        notifyCloud(e.message);
+      }
+    }
+    function matching(files,code) {
+      const re=codePattern(code);
+      return files.filter(f=>re.test(norm(f.name))&&/\.(mp4|mkv|avi|mov|m4v|ts|wmv|webm)$/i.test(f.name));
+    }
+    function sameSize(display,bytes){
+      const size=/^(\d+(?:\.\d+)?)\s*([KMGT])B$/i.exec(norm(display));
+      if(!size||!Number.isSafeInteger(+bytes)||+bytes<=0||+size[1]<=0) return false;
+      const power='KMGT'.indexOf(size[2].toUpperCase())+1;
+      // PikPak omits trailing zeros, e.g. 14.40 MB is displayed as 14.4 MB.
+      const digits=Math.max(2,(size[1].split('.')[1]||'').length);
+      return [1024,1000].some(base=>Number((+bytes/base**power).toFixed(Math.min(digits,6)))===Number(size[1]));
+    }
+    function resolve(files,code,link){
+      const hits=matching(files,code);
+      if(!hits.length) return {state:'missing'};
+      const check=reason=>({state:'check',reason,hits});
+      if(!/^ed2k:/i.test(link)) return check('磁力链接没有可核对的字节数');
+      const [, ,encoded,bytes]=link.split('|');
+      let name;
+      try {name=norm(decodeURIComponent(encoded));}catch{return check('链接文件名无法解析');}
+      const pattern=codePattern(code);
+      if(!pattern.test(name)) return check('链接文件名与番号不符');
+      const candidates=hits.filter(f=>sameSize(f.size,bytes));
+      if(!candidates.length) return check('同番号文件大小不符或尚未显示');
+      if(candidates.length>1) return check('多个版本的显示大小相同');
+      const item=candidates[0];
+      const clean=n=>norm(n).toUpperCase().replace(/[-_. ]+/g,'');
+      const plain=n=>clean(n.replace(/\.[^.]+$/,''))===clean(code);
+      if(clean(name)!==clean(item.name)&&!plain(item.name))
+        return check('同番号文件带有不同的版本标记');
+      return {state:'candidate',item};
+    }
+    const decide=(files,code,link)=>resolve(files,code,link).state;
+    function bindingKey(job){
+      const source=/^ed2k:/i.test(job.link)?job.link.split('|')[4]:
+        new URL(job.link).searchParams.getAll('xt').find(x=>/^urn:(btih|btmh):/i.test(x));
+      if(!source||!job.folderId) return;
+      return 'ltx.pp.bind.v1.'+[job.folderId,job.childId||'-',job.code,source.toLowerCase()].join('.');
+    }
+    function remember(job,item){
+      const key=bindingKey(job);
+      if(!key||!item.row.id||!item.size||!item.row.isConnected||rowName(item.row)!==item.name) return false;
+      GM_setValue(key,{id:item.row.id,name:item.name,size:item.size});
+      return true;
+    }
+    function lookupVideo(files,job){
+      const key=bindingKey(job),saved=key&&GM_getValue(key);
+      if(saved){
+        const hits=matching(files,job.code).filter(f=>f.row.id===saved.id&&f.name===saved.name&&f.size===saved.size);
+        if(hits.length===1) return {state:'candidate',item:hits[0],remembered:true};
+      }
+      return resolve(files,job.code,job.link);
+    }
+    const visible=n=>n?.getClientRects().length>0;
+    const all=(selector,el=document)=>[...el.querySelectorAll(selector)].filter(visible);
+    const rowName=row=>row.querySelector('.name')?.title;
+    function rows(){
+      return all('.list.row, .grid.row').filter(row=>getComputedStyle(row).visibility==='visible').map(row=>{
+        const extra=row.querySelector('.extra-info');
+        const size=norm(row.querySelector('.size')?.textContent)||
+          (extra?.innerText||extra?.textContent||'').match(/[\d.]+\s*[KMGT]B/i)?.[0]||'';
+        return {row,name:rowName(row),size};
+      });
+    }
+    const openRow=row=>row.querySelector('.name .ellipsis').dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,detail:2}));
+    function visitChild(item,job){
+      const {row,name}=item;
+      if(job.childId||location.pathname!==root+'/'+job.folderId||!row.isConnected||
+         !row.classList.contains('folder')||!/^[-\w]+$/.test(row.id)||row.id===job.folderId||
+         rowName(row)!==name||!codePattern(job.code).test(norm(name))) throw Error('子目录已变化，请重新核对。');
+      const id=crypto.randomUUID();
+      GM_setValue(prefix+id,{...job,childId:row.id,childName:name,readOnly:true,autoSubmit:false,until:Date.now()+90000});
+      location.replace(root+'/'+row.id+'#ltxpp-'+id);
+    }
+    async function waitFor(read){
+      for(let i=0;i<60;i++){
+        const result=read();
+        if(result) return result;
+        await new Promise(done=>setTimeout(done,250));
+      }
+      throw Error('页面尚未就绪，请确认已登录、目录名称为 LTXLIB 且文件已加载。');
+    }
+    // Navigate by the verified folder ID. Only the single-use nonce enters the URL.
+    function enterFolder(folder,job) {
+      if(location.pathname!==root || job.folderId || !/^[-\w]+$/.test(folder.id) ||
+         !folder.isConnected || !folder.classList.contains('folder') ||
+         rowName(folder)!=='LTXLIB') throw Error('目录标识无法确认，已停止。');
+      const id=crypto.randomUUID();
+      GM_setValue(prefix+id,{...job,folderId:folder.id});
+      location.replace(root+'/'+folder.id+'#ltxpp-'+id);
+    }
+    function receive(){
+      if(!/^#ltxpp-[a-f0-9-]{36}$/.test(location.hash)) return;
+      const key=prefix+location.hash.slice(7),job=GM_getValue(key);
+      if(!job || !(job.until>Date.now()) || !supportedLink(job.link)) return;
+      if(job.folderId!==undefined && !/^[-\w]+$/.test(job.folderId)) return;
+      if(job.childId!==undefined&&(!job.folderId||!/^[-\w]+$/.test(job.childId)||job.readOnly!==true||job.autoSubmit!==false)) return;
+      const expected=job.folderId?root+'/'+(job.childId||job.folderId):root;
+      if(location.pathname!==expected) return;
+      GM_deleteValue(key);
+      history.replaceState(history.state,'',expected);
+      return job;
+    }
+    // The input can mount before the folder label. Re-query both after each render.
+    async function fillDownload(job,active) {
+      const pause=()=>new Promise(done=>setTimeout(done,150));
+      let reason='未找到云下载输入框',previous,filled;
+      for(let i=0;i<60;i++){
+        if(!active()) throw Error('已离开原 LTXLIB 目录或已取消。');
+        if(job.until<=Date.now()) throw Error('本次请求已过期，请从原站重试。');
+        const areas=all('.el-overlay-dialog .cloud-download-textarea textarea');
+        if(areas.length>1) throw Error('检测到多个云下载输入框，未填写。');
+        const area=areas[0],dialog=area?.closest('.el-overlay-dialog');
+        if(!dialog){
+          if(previous||filled) throw Error('云下载窗口已关闭。');
+          reason='未找到云下载输入框';
+        }else{
+          const labels=all('.folder-name',dialog);
+          const folder=labels.length===1?norm(labels[0].innerText||labels[0].textContent):'';
+          const value=area.value.trim();
+          if(value && value!==job.link) throw Error('输入框已有其他内容，已保留原文。');
+          if(folder!=='LTXLIB') reason=folder?'弹窗保存位置不是 LTXLIB，请检查。':'弹窗未显示唯一的保存目录。';
+          else if(area.disabled||area.readOnly) reason='云下载输入框不可编辑。';
+          else if(area!==previous){
+            previous=area;
+            reason='等待云下载窗口稳定。';
+            await pause();
+            continue;
+          }else if(value===job.link){
+            const create=all('button',dialog).find(b=>norm(b.innerText||b.textContent).replace(/^[+＋]\s*/,'')==='立即创建');
+            if(create&&!create.disabled&&!create.classList.contains('is-disabled')&&create.getAttribute('aria-disabled')!=='true') return area;
+            reason='链接已填入，但 PikPak 尚未启用「立即创建」，请检查链接。';
+            await pause();
+            continue;
+          }else if(!filled){
+            filled=true;
+            area.value=job.link;
+            area.dispatchEvent(new Event('input',{bubbles:true}));
+            reason='正在核对预填结果。';
+            await pause();
+            continue;
+          }else throw Error('链接被清空，已停止，未重复填写。');
+        }
+        previous=null;
+        await pause();
+      }
+      throw Error(reason);
+    }
+    const enabled=key=>GM_getValue('ltx.pp.option.'+key,true)!==false;
+    function maySubmit(job){
+      if(job.childId||job.readOnly!==false||job.autoSubmit!==true||(!job.downloadOnly&&!enabled('submit'))||!supportedLink(job.link)) return false;
+      if(/^magnet:/i.test(job.link)) return true;
+      try {
+        const [, ,name,bytes]=job.link.split('|');
+        return Number(bytes)>0&&codePattern(job.code).test(norm(decodeURIComponent(name)));
+      } catch {return false;}
+    }
+    function cooldown(job){
+      return prefix+'sent.'+job.folderId+'.'+job.code.replace(/[^A-Z0-9]/g,'');
+    }
+    const recent=job=>GM_getValue(cooldown(job))?.until>Date.now();
+    const savedMessage=text=>norm(text).replace(/\s/g,'').includes('文件已保存至您的PikPak云盘');
+    function successPopup(){
+      if(!savedMessage(document.body.innerText)) return null;
+      // The web client may render a styled div instead of a native button.
+      const candidates=new Map();
+      for(const label of all('button,a,[role="button"],span,div,p,strong,b,em,li')){
+        if(norm(label.innerText||label.textContent).replace(/\s/g,'')!=='立即播放'||getComputedStyle(label).visibility!=='visible') continue;
+        const control=label.closest('button,a,[role="button"]')||label;
+        if(control.disabled||control.getAttribute('aria-disabled')==='true'||norm(control.innerText||control.textContent).replace(/\s/g,'')!=='立即播放') continue;
+        let parent=control.parentElement;
+        for(let depth=0;parent&&parent!==document.body&&depth<8;depth++,parent=parent.parentElement){
+          const text=parent.innerText||'';
+          if(!savedMessage(text)) continue;
+          if(parent.querySelector('.grid.row, .list.row')) break;
+          candidates.set(control,text);
+          break;
+        }
+      }
+      // Nested labels and their clickable containers describe one action.
+      const unique=[...candidates.keys()].filter(el=>![...candidates.keys()].some(other=>other!==el&&other.contains(el)));
+      if(unique.length!==1) return {control:null};
+      const control=unique[0];
+      return {control,text:candidates.get(control)};
+    }
+    function popupReason(job,popup,sent){
+      if(!job.autoPlay||!enabled('play')) return '自动打开播放器已关闭';
+      if(!sent||job.readOnly||job.childId) return '当前页面没有可确认的自动提交';
+      if(!popup.control) return '未识别到唯一可用的播放按钮';
+      const codes=norm(popup.text).match(/[A-Z]{2,12}[-_]\d{2,7}(?!\d)/ig)||[];
+      const pattern=codePattern(job.code);
+      if(codes.some(code=>!pattern.test(code))) return '弹窗番号与本次任务不同';
+      const hits=rows().filter(f=>pattern.test(norm(f.name)));
+      const files=hits.filter(f=>!f.row.classList.contains('folder'));
+      const match=lookupVideo(files,job);
+      if(match.state==='check') return match.reason;
+      if(hits.length>1&&match.state!=='candidate') return '当前目录有多个候选';
+      if(!codes.length&&match.state!=='candidate'&&GM_listValues().some(k=>k.startsWith(prefix+'sent.')&&k!==cooldown(job)&&GM_getValue(k)?.until>Date.now()&&!GM_getValue(k)?.done))
+        return '有其他任务尚未确认，弹窗没有番号';
+      return '';
+    }
+    const canPlayPopup=(job,popup,sent)=>!popupReason(job,popup,sent);
+    function submitOnce(job,area,active){
+      if(provider()!=='pikpak'||!maySubmit(job)||!active()||job.until<=Date.now()||recent(job)) return false;
+      const dialog=area.closest('.el-overlay-dialog');
+      if(!dialog||!visible(area)||area.disabled||area.readOnly||area.value!==job.link) return false;
+      const labels=all('.folder-name',dialog);
+      if(labels.length!==1||norm(labels[0].innerText||labels[0].textContent)!=='LTXLIB') return false;
+      const buttons=all('button',dialog).filter(b=>norm(b.innerText||b.textContent).replace(/^[+＋]\s*/,'')==='立即创建');
+      const b=buttons[0];
+      if(buttons.length!==1||b.disabled||b.classList.contains('is-disabled')||b.getAttribute('aria-disabled')==='true') return false;
+      if(savedMessage(document.body.innerText)||rows().some(f=>codePattern(job.code).test(norm(f.name)))) return false;
+      GM_setValue(cooldown(job),{until:Date.now()+180000});
+      b.click();
+      return true;
+    }
+    async function guardedSubmit(job,area,active){
+      if(!navigator.locks?.request) return false;
+      return navigator.locks.request('ltx.pp.submit',{ifAvailable:true},lock=>!!lock&&submitOnce(job,area,active));
+    }
+    function playCandidate(job,item,here){
+      if(!here()||!item.row.isConnected||item.row.querySelector('.name')?.title!==item.name) return false;
+      const files=rows().filter(f=>!f.row.classList.contains('folder'));
+      if(lookupVideo(files,job).item?.row!==item.row) return false;
+      openRow(item.row);
+      return true;
+    }
+    async function target(job){
+      const {link,code,folderId}=job;
+      const host=document.createElement('div'),box=document.createElement('div');
+      host.attachShadow({mode:'closed'}).append(box);
+      box.style.cssText='position:fixed;bottom:16px;right:16px;background:#16233b;color:white;padding:15px;border-radius:12px;z-index:2147483646;width:min(335px,80vw);font:14px/1.6 system-ui';
+      document.body.append(host);
+      const status=text=>box.replaceChildren(code+' · '+text,button('关闭',()=>host.remove()));
+      status(folderId?'核对 LTXLIB 内容…':'查找 LTXLIB…');
+      try{
+        if(!folderId){
+          const folder=await waitFor(()=>{
+            const hits=rows().filter(f=>f.name==='LTXLIB'&&f.row.classList.contains('folder'));
+            if(hits.length>1) throw Error('存在多个 LTXLIB，请手动选择。');
+            return hits[0]?.row;
+          });
+          if(host.isConnected) enterFolder(folder,job);
+          return;
+        }
+        const path=root+'/'+(job.childId||folderId);
+        const here=()=>{
+          if(!host.isConnected||location.pathname!==path) return false;
+          const crumbs=all('.pp-link-button').map(n=>norm(n.textContent));
+          return crumbs.includes('LTXLIB')&&(!job.childId||crumbs.includes(norm(job.childName)));
+        };
+        if(job.childId) status('只读检查番号子目录…');
+        await waitFor(()=>here()&&!rows().some(f=>f.row.id===folderId)&&(rows().length||document.body.innerText.includes('暂无文件内容')));
+        if(job.until<=Date.now()) throw Error('本次请求已过期，请从原站重试。');
+        let timer,opened=false,leaving=false,stopWatch=()=>clearInterval(timer);
+        async function inspect(prefill) {
+          if(!here()||leaving) return;
+          const entries=rows();
+          const files=entries.filter(f=>!f.row.classList.contains('folder'));
+          const dirs=entries.filter(f=>f.row.classList.contains('folder')&&codePattern(code).test(norm(f.name)));
+          if(!job.childId&&dirs.length){
+            stopWatch();
+            if(dirs.length!==1||matching(files,code).length) return status('同番号有多个候选，请手动选择。');
+            leaving=true;
+            status('已找到番号子目录，正在进入…');
+            visitChild(dirs[0],job);
+            return;
+          }
+          const {state:result,item,reason,hits,remembered}=lookupVideo(files,job);
+          if(result==='candidate'){
+            stopWatch();
+            const auto=!opened&&job.autoPlay===true&&enabled('play');
+            opened=true;
+            status((remembered?'已找到记住的文件。':'')+(auto?'正在尝试打开播放器，若未播放请点下方按钮。':'请核对后打开。'));
+            if(remembered) box.append(button('忘记关联',()=>{GM_deleteValue(bindingKey(job));status('已解除本条资源关联。');}));
+            box.append(button('打开 '+item.name+' · '+item.size,()=>{
+              if(!playCandidate(job,item,here)) status('文件列表已变化，请重新核对。');
+            }));
+            if(auto) playCandidate(job,item,here);
+            return;
+          }
+          if(result==='check'||rows().some(f=>codePattern(code).test(norm(f.name)))){
+            if(!prefill&&timer){status('发现同番号项目，等待文件信息更新，未自动选取。');return;}
+            status((reason||'同番号项目不是可识别的视频')+'，未自动播放。');
+            for(const hit of hits||[]){
+              const current=()=>here()&&rows().some(f=>f.row===hit.row&&f.name===hit.name&&f.size===hit.size);
+              box.append(button('打开 '+hit.name+' · '+hit.size,()=>{
+                if(current()) openRow(hit.row);
+              }));
+              if(hit.row.id&&hit.size&&bindingKey(job)) box.append(button('记住并打开 '+hit.size,()=>{
+                if(!current()||!remember(job,hit)) return status('文件已变化，未记住。');
+                openRow(hit.row);
+              }));
+            }
+            return;
+          }
+          if(job.childId){
+            status('子目录内未找到可核对的同番号视频。请检查文件名或下载进度，未重复提交。');
+            box.append(button('重新匹配',()=>inspect(false)));
+            return;
+          }
+          if(!prefill) return;
+          if(job.readOnly){status('只读查询未匹配到视频，未创建下载。');return;}
+          const active=()=>host.isConnected&&location.pathname===path;
+          function watch(area,sent=false){
+            const end=Date.now()+180000;
+            let popupSince=0;
+            const intervene=e=>{
+              if(e.isTrusted&&e.target.closest?.('button,a,[role="button"],.el-overlay-dialog,.row')) sent=false;
+            };
+            stopWatch=()=>{
+              clearInterval(timer);
+              document.removeEventListener('click',intervene,true);
+            };
+            if(sent) document.addEventListener('click',intervene,true);
+            timer=setInterval(()=>{
+              if(!active()) return stopWatch();
+              if(Date.now()>=end){
+                stopWatch();
+                status('等待结束，请检查 PikPak 任务和文件列表。没有重试提交。');
+                box.append(button('重新匹配',()=>inspect(false)));
+                return;
+              }
+              const popup=successPopup();
+              if(popup){
+                if(!popupSince) popupSince=Date.now();
+                const why=popupReason(job,popup,sent);
+                if(why&&sent&&Date.now()-popupSince<8000){
+                  status('已保存，正在核对播放入口 · '+why);
+                  return;
+                }
+                stopWatch();
+                if(!opened&&!why){
+                  const key=cooldown(job);
+                  GM_setValue(key,{...GM_getValue(key),done:true});
+                  opened=true;
+                  status('已保存，正在尝试播放。如未启动，请手动点「立即播放」。');
+                  popup.control.click();
+                }else status(job.downloadOnly?'PikPak 已显示保存成功。':(why||'已尝试打开播放器')+'，请手动点「立即播放」。');
+                return;
+              }
+              if(area&&visible(area)){
+                if(Date.now()>end-165000) status('下载窗口仍打开，请检查 PikPak 提示，未自动重试。');
+                return;
+              }
+              if(!all('.el-overlay-dialog').length) inspect(false).catch(e=>{stopWatch();status(e.message);});
+            },2000);
+          }
+          if(recent(job)){status('三分钟内已尝试提交该番号，仅等待列表更新。');watch();return;}
+          status('当前列表未匹配，准备云下载。');
+          const btn=all('button').find(n=>norm(n.textContent)==='云下载');
+          if(!btn||all('.el-overlay-dialog').length) throw Error('请检查云下载窗口。');
+          btn.click();
+          status('等待 PikPak 确认保存目录…');
+          // The modal may hide the breadcrumb. The route ID and dialog destination must both match.
+          let touched=false;
+          const onClick=e=>{if(e.isTrusted&&e.target.closest?.('.el-overlay-dialog')) touched=true;};
+          const onInput=e=>{if(e.isTrusted&&e.target.closest?.('.cloud-download-textarea')) touched=true;};
+          document.addEventListener('click',onClick,true);
+          document.addEventListener('input',onInput,true);
+          try{
+            const area=await fillDownload(job,active);
+            const sent=maySubmit(job)&&await guardedSubmit(job,area,()=>active()&&!touched);
+            status(sent?'已点击「立即创建」，等待文件出现。':'未自动提交，请核对链接、目录及已有任务后手动确认。');
+            watch(area,sent);
+          }finally{
+            document.removeEventListener('click',onClick,true);
+            document.removeEventListener('input',onInput,true);
+          }
+        }
+        await inspect(true);
+        if(!job.childId&&!leaving&&here()) box.append(button('重新匹配',()=>inspect(false)));
+      }catch(e){status(e.message);}
+    }
+    for(const key of GM_listValues()) if(key.startsWith(prefix)&&!(GM_getValue(key)?.until>Date.now())) GM_deleteValue(key);
+    function resume(){
+      const job=receive();
+      if(job&&provider()==='pikpak') target(job);
+    }
+    return {launch,resume};
+  }
+  const pikpak=usePik?createPikPak():null;
+  if(location.hostname==='mypikpak.com'){
+    pikpak?.resume();
+    return;
+  }
   if (!document.querySelector('meta[name=ltx-app]')) return;
 
   const taskEndpoint = 'https://clouddownload.115.com/web/';
@@ -64,18 +540,8 @@
     if ([false,0,'0'].includes(reply.state)) throw serviceError(reply);
     return reply;
   }
-  function supportedLink(value) {
-    if (typeof value!=='string' || value.length>16384 || /[\x00-\x1f\x7f]/.test(value)) return false;
-    if (/^magnet:\?/i.test(value)) {
-      return new URL(value).searchParams.getAll('xt').some(xt=>
-        /^urn:(?:btih:(?:[a-f0-9]{40}|[a-z2-7]{32})|btmh:1220[a-f0-9]{64})$/i.test(xt));
-    }
-    const [scheme,type,name,size,digest,...options] = value.split('|');
-    return scheme.toLowerCase()==='ed2k://' && type==='file' && !!name &&
-      /^\d+$/.test(size) && /^[a-f\d]{32}$/i.test(digest) &&
-      options.every(part=>!part || part==='/' || /^[hs]=\S+$/i.test(part));
-  }
   async function submitTask(link, folder) {
+    if(provider()!=='115') throw Error('网盘设置已变化，未提交。');
     if (!supportedLink(link)) throw Error('资源链接无效。');
     const fields = {ac:'add_task_urls','url[0]':link};
     if (!folder) throw Error('未指定保存目录。');
@@ -212,7 +678,7 @@
     for (const f of exact.slice(0,5)) log('同大小候选 · '+(f.pc||f.pick_code?'有播放标识':'缺少播放标识'),false,f.cid);
     log('仅核对元数据。未找到不代表文件已删除。');
   }
-  GM_registerMenuCommand('诊断 ED2K 任务（只读）',()=>{
+  if(!usePik) GM_registerMenuCommand('诊断 ED2K 任务（只读）',()=>{
     const host=document.createElement('div');
     const root=host.attachShadow({mode:'closed'});
     document.body.append(host);
@@ -244,19 +710,6 @@
     };
     d.showModal();
   });
-  function codeFor(copy) {
-    const raw = pickerCode(copy.closest(pickerSelector)) || copy.closest('[data-code]')?.dataset.code ||
-      copy.closest('.hero-info')?.querySelector('.code-pill:not(.done) span')?.textContent;
-    return String(raw || '').normalize('NFKC').trim().toUpperCase();
-  }
-  function codePattern(code) {
-    if (!/^[A-Z0-9]+(?:[-_. ]+[A-Z0-9]+)*$/.test(code || '') || !/[0-9]/.test(code))
-      throw Error('无法确认当前番号，请从带番号的卡片重试。');
-    const parts = code.split(/[-_. ]+/);
-    if (parts.length === 1 && /^[A-Z]+\d+$/.test(code))
-      parts.splice(0,1,...code.match(/[A-Z]+|\d+/g));
-    return new RegExp('(?:^|[^A-Z0-9])'+parts.join('[-_. ]*')+'(?=$|[^A-Z0-9])','i');
-  }
   function matchingVideos(rows, code) {
     const pattern = codePattern(code);
     const matches = rows.filter(f => {
@@ -478,24 +931,7 @@
 
   // The site's copy button synchronously sends the selected link to writeText.
   // Capture just this invocation, never read the clipboard or retain the hook.
-  function selectedLink(button) {
-    const c = unsafeWindow.navigator.clipboard;
-    if (!c) throw Error('浏览器不支持此复制入口。');
-    const before = Object.getOwnPropertyDescriptor(c,'writeText');
-    let link;
-    Object.defineProperty(c,'writeText',{configurable:true,value:text => {
-      if (supportedLink(text)) link = text;
-    }});
-    try { button.click(); }
-    finally {
-      if (before) Object.defineProperty(c,'writeText',before);
-      else delete c.writeText;
-    }
-    if (!link) throw Error('未取得链接，请确认资源可用或刷新页面。');
-    return link;
-  }
   // Only the first listed performer is used. Never substitute the second one.
-  const norm = s => String(s || '').normalize('NFKC').trim();
   const validName = s => !!s && s.length<=80 && !/[<>:"/\\|?*\x00-\x1f]/.test(s)
     && !/^(?:\.+|VR|云下载|未知|不明|unknown)$|未知女优/i.test(s);
   const actorKey = code => 'ltx.first.v2.'+norm(code).toUpperCase().replace(/[-_. ]/g,'');
@@ -598,7 +1034,7 @@
   const project='https://github.com/pliskinfree/ltx-115-player';
   const raw='https://raw.githubusercontent.com/pliskinfree/ltx-115-player/';
   const manifest=raw+'main/update.json';
-  const currentVersion='3.1.0-beta.2';
+  const currentVersion='3.2.0-beta.1';
   const day=86400000;
   function versionParts(v) {
     const m=typeof v==='string' && /^(\d{1,8})\.(\d{1,8})\.(\d{1,8})(?:-beta\.(\d{1,8}))?$/.exec(v);
@@ -737,16 +1173,29 @@
     `);
     const d=add(shadow,'dialog'), draft={...settings()};
     d.onclose=()=>host.remove();
-    add(d,'h2','115 播放助手设置');
-    add(d,'p','新下载和整理使用所选目录。切换目录不会移动旧文件。');
+    add(d,'h2','LTX 云播放助手');
+    const cloud=add(add(d,'label','默认网盘'),'select');
+    add(cloud,'option','115 网盘').value='115';
+    add(cloud,'option','PikPak').value='pikpak';
+    cloud.value=provider();
+    const ppPane=add(d,'div'),drivePane=add(d,'div');
+    add(ppPane,'p','播放和单条下载使用 PikPak 根目录下的 LTXLIB。请先登录并创建该目录。暂不支持批量下载和演员归档。');
+    add(ppPane,'p','手动下载会直接尝试创建任务，不自动播放。不会更改 115 的已添加记录。');
+    const syncPanes=()=>{
+      const pp=cloud.value==='pikpak';
+      ppPane.hidden=!pp;
+      drivePane.hidden=pp;
+    };
+    syncPanes();
+    add(drivePane,'p','新下载和整理使用所选目录。切换目录不会移动旧文件。');
     function select(label,key,items) {
-      const el=add(add(d,'label',label),'select');
+      const el=add(add(drivePane,'label',label),'select');
       for (const [value,text] of items) add(el,'option',text).value=value;
       el.value=draft[key];
       el.onchange=()=>{draft[key]=el.value; render();};
     }
     select('缓存目录','mode',[['cloud','云下载'],['ltx','LTXLIB'],['custom','自定义已有目录']]);
-    const picker=add(d,'div'), path=add(picker,'strong'), nav=add(picker,'div'), folders=add(picker,'section');
+    const picker=add(drivePane,'div'), path=add(picker,'strong'), nav=add(picker,'div'), folders=add(picker,'section');
     const browse=add(nav,'button','从根目录选择'),up=add(nav,'button','上一级'),choose=add(nav,'button','选用当前目录');
     let trail=[],ticket=0;
     function render() {
@@ -780,15 +1229,20 @@
     up.onclick=()=>visit(trail.slice(0,-1));
     choose.onclick=()=>{draft.path=trail;render();};
     select('检索范围','scope',[['only','仅缓存目录'],['both','缓存目录优先，再查云下载'],['all','全盘检索']]);
-    add(d,'p','包含子目录。全盘检索仅影响查找，不改变下载和整理位置。');
-    const inputs=controls.map(([key,label,def])=>{
-      const row=add(d,'label'), box=add(row,'input');
+    add(drivePane,'p','包含子目录。全盘检索仅影响查找，不改变下载和整理位置。');
+    cloud.onchange=()=>{syncPanes();render();};
+    const inputs=[...controls,
+      ['ltx.pp.option.submit','播放未命中时自动提交 PikPak 云下载',true],
+      ['ltx.pp.option.play','自动打开 PikPak 播放器',true]
+    ].map(([key,label,def])=>{
+      const parent=key.startsWith('ltx.pp.')?ppPane:key==='ltx.update.enabled'?d:drivePane;
+      const row=add(parent,'label'), box=add(row,'input');
       box.type='checkbox';
       box.checked=GM_getValue(key,def)??def;
       add(row,'span',label);
       return [key,box];
     });
-    add(d,'p','接管下载时请停用旧下载插件。Shift 点击播放只查询。');
+    add(d,'p','请停用独立下载和 PikPak 脚本。Shift 点击播放只查询。保存后请刷新其他原站标签页。');
     updateSettings(add,d);
     const error=add(d,'output'),footer=add(d,'footer'),save=add(footer,'button','保存并刷新');
     add(footer,'button','取消').onclick=()=>d.close();
@@ -796,15 +1250,16 @@
       if (!e.isTrusted || save.disabled) return;
       save.disabled=true;
       const previous=ticket;
-      const config={...draft};
+      const selected=cloud.value,config={...draft};
       try {
-        if (config.mode==='custom') {
+        if (selected==='115'&&config.mode==='custom') {
           if (!config.path.length) throw Error('请先选用一个已有目录。');
           await selectedRoot(config,await children('0'));
         }
         if (!d.open || ticket!==previous) return;
         for (const [key,box] of inputs) GM_setValue(key,box.checked);
-        GM_setValue(configKey,config);
+        if(selected==='115') GM_setValue(configKey,config);
+        GM_setValue(providerKey,selected);
         d.close();
         location.reload();
       } catch(err) { error.textContent=err.message; }
@@ -813,7 +1268,7 @@
     render();
     d.showModal();
   }
-  GM_registerMenuCommand('播放助手设置 · 缓存目录与检索',openSettings);
+  GM_registerMenuCommand('播放助手设置 · 默认网盘与缓存目录',openSettings);
   async function write115(action,fields) {
     if (!['move','add'].includes(action)) throw Error('未知整理操作。');
     const result = await request115(filesAPI+'/'+action,fields,true);
@@ -1014,8 +1469,7 @@
     } catch(err) { info.textContent=err.message; }
   }
   const autoSort = ()=>(GM_getValue('archive.new')??false)===true;
-  GM_registerMenuCommand('整理缓存目录 · 预览',preview);
-  const pickerSelector='dialog[aria-labelledby="resource-picker-title"]';
+  if(!usePik) GM_registerMenuCommand('整理缓存目录 · 预览',preview);
   const largeFirst=()=>GM_getValue('ltx.largeFirst',false)===true;
   const retryVersion=()=>GM_getValue('ltx.switchVersion',false)===true;
   function versionSize(url) {
@@ -1034,9 +1488,6 @@
   function sizeRank(label) {
     const m=/^([\d.]+)\s*(MB|GB|TB)$/i.exec(label.trim());
     return m ? Number(m[1])*1024**(['MB','GB','TB'].indexOf(m[2].toUpperCase())+2) : 0;
-  }
-  function pickerCode(dialog) {
-    return norm(dialog?.querySelector?.('.code-badge')?.textContent).toUpperCase();
   }
   function resources(dialog) {
     return [...dialog.querySelectorAll('.res-list .res-row')].map(row=>({
@@ -1237,6 +1688,7 @@
     },true);
 
     async function handle(req,test) {
+      if(provider()!=='115') throw Error('网盘设置已变化，请刷新页面。');
       if (String(req.target?.type??'115')!=='115') throw Error('助手只接管 115，请在下载设置选择 115。');
       if (test) {
         await cloudRoot();
@@ -1277,10 +1729,26 @@
     data.ltx115='1';
   }
 
-  if (GM_getValue('ltx.bridge')!==false) installDownloadBridge();
+  function routeDownload(e){
+    if(!e.isTrusted) return;
+    const b=e.target.closest?.('button');
+    if(!b) return;
+    const batch=b.matches('dialog[aria-labelledby="batch-title"] .option.primary');
+    if(!batch&&!b.matches('.card .add-btn, .res-btn.add-btn, .res-row .add-act')) return;
+    if(!usePik&&provider()==='115') return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if(!sameProvider()) return;
+    if(batch) return notifyCloud('PikPak 暂不支持批量下载，请逐条添加。');
+    const scope=b.closest('.res-row, .card, .detail-page, .hero-info');
+    const copies=scope?.querySelectorAll(b.matches('.res-row .add-act')?'.res-acts .copy-act':'.copy-btn');
+    if(copies?.length!==1||copies[0].disabled) return notifyCloud('未能确认唯一资源，请打开资源列表后再试。');
+    pikpak.launch(copies[0],b,e.shiftKey,true);
+  }
+  window.addEventListener('click',routeDownload,true);
+  if (!usePik&&GM_getValue('ltx.bridge')!==false) installDownloadBridge();
   function decorate() {
-    indexPage();
-    decoratePicker();
+    if(!usePik){indexPage();decoratePicker();}
     for (const copy of document.querySelectorAll('.card .copy-btn, .res-btn.copy-btn, .res-row .res-acts .copy-act')) {
       if (copy.disabled || copy.nextElementSibling?.classList.contains('ltx-play')) continue;
       const b = document.createElement('button');
@@ -1289,11 +1757,20 @@
       b.textContent = '▶ 播放';
       b.title = !canAdd() ? '只读播放 · 仅查询允许的目录' : '通过 115 播放，按住 Shift 点击只查询，否则未命中会提交云下载';
       b.style.cssText = 'border:none;border-radius:8px;background:#007c72;color:white;font:600 13px system-ui;padding:6px 9px;cursor:pointer;white-space:nowrap;flex-shrink:0';
-      b.onclick = e => { e.stopPropagation(); if (e.isTrusted) play(copy,e.shiftKey); };
+      b.onclick=e=>{
+        e.stopPropagation();
+        if(!e.isTrusted||!sameProvider()) return;
+        if(usePik) pikpak.launch(copy,b,e.shiftKey);
+        else play(copy,e.shiftKey);
+      };
       if (copy.matches('.copy-act')) {
         copy.parentElement.style.flexWrap='wrap';
         b.title='只播放这一条资源，不自动换版本。Shift 点击只读查询';
       }
+      if(usePik){
+        b.style.background='#3166eb';
+        b.title='通过 PikPak 播放 · Shift 点击仅查询';
+      }else b.title='115 · '+b.title;
       copy.after(b);
     }
   }

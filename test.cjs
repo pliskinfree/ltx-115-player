@@ -7,7 +7,7 @@ const root = '123456789123456788', dest='123456789123456787';
 const home={cid:'0',data:[{cid:root,n:'LTXLIB',pid:'0'}]};
 let homeReply=home;
 const handlers={},answers=[];
-const ctx = {
+const ctx = {location:{hostname:"ltxlib.dpdns.org"},window:{addEventListener(){}},
   CustomEvent:class {constructor(type,init){this.type=type;this.detail=init.detail;}},
   document:{querySelector:()=>true,documentElement:{dataset:{}},addEventListener(k,f){handlers[k]=f},dispatchEvent(e){assert.equal(e.type,"ltx115:result");answers.push(JSON.parse(e.detail))}},
   URL,URLSearchParams,TextEncoder,TextDecoder, setTimeout:f=>f(),
@@ -411,7 +411,7 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   ctx.document.body=new Element('body');
   ctx.document.createElement=tag=>new Element(tag);
   ctx.openSettings();
-  const selects=elements.filter(e=>e.tag==='select');
+  const [cloud,...selects]=elements.filter(e=>e.tag==='select');assert.equal(cloud.value,'115');
   const click=label=>elements.findLast(e=>e.tag==='button'&&e.textContent===label).onclick({isTrusted:true});
   assert.equal(selects[0].value,'ltx');
   selects[0].value='custom';selects[0].onchange();
@@ -459,11 +459,11 @@ const run = ()=>ctx.prepare(url,()=>{},()=>true,'ABC-123');
   assert.equal(checks,1);
   assert.equal(elements.filter(e=>e.tag==='aside').length,0);
   const nextDay=()=>cache.delete('ltx.update.checked');
-  remote={version:'3.2.0-beta.1',notes:['<b>plain text</b>'],url:'https://example.org/'};
+  remote={version:'3.2.0-beta.2',notes:['<b>plain text</b>'],url:'https://example.org/'};
   nextDay();
   await ctx.autoUpdate();
   assert.equal(elements.findLast(e=>e.tag==='li').textContent,remote.notes[0]);
-  assert.equal(elements.findLast(e=>e.textContent==='立即更新').href,'https://raw.githubusercontent.com/pliskinfree/ltx-115-player/v3.2.0-beta.1/ltx-player.user.js');
+  assert.equal(elements.findLast(e=>e.textContent==='立即更新').href,'https://raw.githubusercontent.com/pliskinfree/ltx-115-player/v3.2.0-beta.2/ltx-player.user.js');
   click('稍后提醒');
   nextDay();
   await ctx.autoUpdate();
